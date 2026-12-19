@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import time
 import uuid
@@ -36,6 +37,43 @@ def _blen(s: str) -> int:
     return len(s.encode())
 
 
+# The web board's SHOT_RE (web/main.mjs): `Screenshot: /abs/path.png | caption`.
+SHOT_RE = re.compile(r"^\s*(?:[-*]\s*)?screenshot:\s*`?(/[^\s`|]+\.(?:png|jpe?g|webp))`?\s*(?:\|\s*(.+?))?\s*$",
+                     re.I | re.M)
+MAX_FRAME_BYTES = 8 * 1024 * 1024  # web/main.mjs MAX_FRAME_BYTES
+
+
+def check_screenshots(sw, actor: str, text: str) -> list[str]:
+    """Warns about flagged screenshots the web board cannot show: /api/frame
+    serves only image files under <appData>/brain/ up to MAX_FRAME_BYTES."""
+    paths = list(dict.fromkeys(g[1] for g in SHOT_RE.finditer(text)))
+    if not paths:
+        return []
+    brain = sw.dir.parent.parent.parent
+    shots = sw.dir.parent.parent / "screenshots" / actor
+    try:
+        root = os.path.realpath(brain) + os.sep
+    except OSError:
+        return []
+    warns = []
+    for p in paths:
+        why = ""
+        try:
+            real = os.path.realpath(p)
+            if not real.startswith(root):
+                why = "it is outside the swarm's brain folder"
+            elif not os.path.isfile(real):
+                why = "no such file"
+            elif os.path.getsize(real) > MAX_FRAME_BYTES:
+                why = "it is larger than 8 MiB"
+        except OSError:
+            why = "no such file"
+        if why:
+            warns.append(f"`Screenshot: {p}` will not show on the board ({why}); copy it under {shots}/ "
+                         f"and flag the copy's path in a new post")
+    return warns
+
+
 # ================================================================ post_message
 def cmd_post(flags: Flags) -> str:
     sw = need(flags)
@@ -60,6 +98,8 @@ def cmd_post(flags: Flags) -> str:
     if B.channel_mentions(text) and reg:
         warns += B.check_channel_mentions(text, reg)
     warns += B.check_member_mentions(text, members)
+    if B.role_of(actor, members.get(actor) or {}) in ("", "worker"):  # whose frames the board shows
+        warns += check_screenshots(sw, actor, text)
     try:
         msg, _ = sw.post(actor, text, chan, request_id=flags.str("request_id") or str(uuid.uuid4()))
     except ToolError as e:

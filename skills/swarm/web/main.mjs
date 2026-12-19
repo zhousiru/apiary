@@ -1087,7 +1087,7 @@ const rosterNames = (roster) =>
 function derivedBoardOf(appData, id, { roster, names = rosterNames(roster), msgs, boardKey, boardEpoch = 0, remote = null }) {
   return computeDerivedBoard(`${appData}\0${id}\0${remote ? 'r' : 'f'}`, boardKey, boardEpoch, roster, names, msgs, remote, {
     roleOf, isRoleWorker, boardTimeMs, channelAddressees,
-    appendPostedFrames: BUILTIN_OVERVIEW ? appendPostedFrames : null,
+    appendPostedFrames: BUILTIN_OVERVIEW ? (out, r, m) => appendPostedFrames(out, r, m, (f) => servableFrame(appData, f)) : null,
     maxPostedFrames: MAX_POSTED_FRAMES,
   });
 }
@@ -1683,22 +1683,31 @@ for (const [route, [file, type]] of Object.entries(STATIC)) {
 const SHOT_RE = /^\s*(?:[-*]\s*)?screenshot:\s*`?(\/[^\s`|]+\.(?:png|jpe?g|webp))`?\s*(?:\|\s*(.+?))?\s*$/gim;
 // LINT.ThenChange(../../../../../../../../core/native_swarm/kill_cleanup.go:swarm_screenshot_re)
 const MAX_POSTED_FRAMES = 24;
-function appendPostedFrames(out, roster, msgs) {
+function appendPostedFrames(out, roster, msgs, servable = null) {
   for (const m of msgs) {
     // Workers only: not the coordinator (its briefs quote the format), nor a
     // narrator or monitor, whatever role string it was added with.
     const who = roster.members?.[m.agent];
     if (!who || who.role === 'coordinator' || isRoleWorker(m.agent, who)) continue;
     for (const g of String(m.text ?? '').matchAll(SHOT_RE)) {
+      // A path /api/frame would refuse (outside <appData>/brain/, missing, too
+      // large) would only show as a broken image and push a good frame out.
+      if (servable && !servable(g[1])) continue;
       out.delete(g[1]);
       out.set(g[1], { path: g[1], seq: Number(m.seq) || 0, caption: String(g[2] || '').slice(0, 80) });
     }
   }
 }
-function postedFrames(roster, msgs) {
+function postedFrames(roster, msgs, servable = null) {
   const out = new Map(); // path -> frame (a re-posted path moves to its latest post)
-  appendPostedFrames(out, roster, msgs);
+  appendPostedFrames(out, roster, msgs, servable);
   return [...out.values()].slice(-MAX_POSTED_FRAMES);
+}
+// Whether /api/frame can serve this posted path: an image file under
+// <appData>/brain/ (after symlinks) within MAX_FRAME_BYTES.
+function servableFrame(appData, target) {
+  if (!withinBrain(appData, target, true)) return false;
+  try { return statSync(target).size <= MAX_FRAME_BYTES; } catch { return false; }
 }
 
 const FRAME_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
@@ -1720,7 +1729,7 @@ app.api('/api/frame', (data) => {
   const frames = Array.isArray(view?.reel?.frames) ? view.reel.frames : [];
   const listed = frames.some((f) => f && f.path === target) || (BUILTIN_OVERVIEW && !frames.length &&
       postedFrames(roster || { members: {} }, remote ? remoteWatch(remote).messages :
-        readBrainBoard(appData, join(dir, 'board.jsonl')).msgs).some((f) => f.path === target));
+        readBrainBoard(appData, join(dir, 'board.jsonl')).msgs, (f) => servableFrame(appData, f)).some((f) => f.path === target));
   if (!listed) return notFound();
   const type = FRAME_EXT[(target.match(/\.[a-z]+$/i)?.[0] || '').toLowerCase()];
   const root = brainPrefix(appData);

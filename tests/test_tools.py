@@ -104,6 +104,24 @@ class PostMessage(Base):
         self.assertEqual(out, {"status": "posted", "seq": 4, "channel": "ui"})
         self.assertEqual(self.j("post_message", "--text", "   ")["seq"], 5)  # whitespace is a post
 
+    def test_screenshot_warnings(self):
+        sw = self.sw()
+        shots = sw.dir.parent.parent / "screenshots" / "w"
+        shots.mkdir(parents=True)
+        (shots / "ok.png").write_bytes(b"png")
+        outside = Path(self.tmp.name) / "out.png"
+        outside.write_bytes(b"png")
+        text = (f"done\nScreenshot: {shots / 'ok.png'} | fine\nScreenshot: {outside} | elsewhere\n"
+                f"- Screenshot: `{shots / 'gone.png'}`")
+        out = self.j("post_message", "--text", text, member="w")
+        self.assertEqual(out["warnings"], [
+            f"`Screenshot: {outside}` will not show on the board (it is outside the swarm's brain folder); "
+            f"copy it under {shots}/ and flag the copy's path in a new post",
+            f"`Screenshot: {shots / 'gone.png'}` will not show on the board (no such file); "
+            f"copy it under {shots}/ and flag the copy's path in a new post"])
+        # The coordinator's posts are not frames (its briefs quote the format).
+        self.assertNotIn("warnings", self.j("post_message", "--text", f"Screenshot: {outside}"))
+
     def test_refusals(self):
         self.assertEqual(self.err("post_message", "--text", ""), "text is required")
         self.assertEqual(self.err("post_message", "--text", "x" * 65537),
