@@ -1,0 +1,6 @@
+interface:
+  display_name: "Swarm"
+  short_description: "Run a swarm of Claude Code / Codex workers on one task through a shared board"
+policy:
+  # like agy's /swarm: only when the user asks for it ($swarm), never on the model's own initiative
+  allow_implicit_invocation: false
