@@ -27,9 +27,9 @@ again. The user talks only to you.
 1. **Own it end to end.** Whoever makes a part proves it works and fixes it;
    whoever finds a defect later fixes that too. A handover pays for the same
    context twice.
-2. **Settle what is shared before splitting.** Interfaces, common code and one
-   finished example live in the repository, so workers follow them instead of
-   negotiating.
+2. **Settle what is shared before splitting.** Interfaces, one finished example
+   and every piece two parts will need live in the repository, so workers follow
+   them instead of negotiating.
 3. **Split only what pays.** Every worker first has to read its way in. Give it a
    part that is large, self-contained and independent of unfinished work, and
    keep the rest.
@@ -42,7 +42,8 @@ again. The user talks only to you.
    standard you expect of the rest, and let tools enforce the rules they can.
    Where the user's judgement decides, get it on the example. Commit.
 2. **Split.** Give each worker one part with its own files. Note what crosses
-   parts; checking it is yours.
+   parts; checking it is yours. Only you merge: a shared change goes through your
+   integration branch, and the brief tells workers to take it only from there.
 3. **Brief.** State the goal, what the worker owns, what to read first, and what
    done means and how to prove it. The brief is all it knows. Add every worker in
    one turn, write the plan (`references/pane.md`), and end the reply with the
