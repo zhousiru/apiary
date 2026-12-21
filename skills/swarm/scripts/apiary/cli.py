@@ -220,6 +220,8 @@ USAGE = f"""usage (agy tool -> command):
   swarm end                             end this swarm (kills its workers); the next add starts a new one
   swarm list                            every swarm on this machine, ended ones included
   swarm board [--lan true|false]        the board's link; --lan true opens it to other devices on the network
+  swarm reserve [--percent 5] [--weekly 2] [--harness claude,codex]   pause workers when this much of the
+        5-hour / weekly quota is left (0 = off); by default on the coordinator's own harness
   swarm permissions --mode auto|bypass [--name w[,w2]]   a worker's permissions from its next turn, or
         (no name, coordinator) the swarm default for later adds; only the coordinator grants bypass
   post_message{{text}}                {BIN} post_message --text - <<'EOF' ... EOF  [--channel c]

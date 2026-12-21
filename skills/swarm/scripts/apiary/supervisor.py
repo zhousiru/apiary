@@ -20,12 +20,17 @@ invocations (claude -p / codex exec / agy --input-format stream-json):
 - when the turn's process exits the supervisor applies the same rules again
   (they are idempotent; harnesses without hooks rely on them): ParkOnStop for
   a turn that ended, CheckStop without blocking for a failed one; a turn that
-  failed on quota records agy's quota pause and sits out (sitOutForQuota)
-  until its model changes or the board moves past the pause;
+  failed on quota pauses its member until the quota resets or its model
+  changes (wake.quota_hold): rings are kept, and the member is resumed then;
+- while turns run, the quota numbers they report are followed: once the plan
+  the coordinator runs on is down to its reserve (quota.reserve_pause), its
+  workers' turns end after their current step (the step hook) and none starts
+  until the reset; a weekly limit is told to the coordinator;
 - a nudge (a post naming a working member) never interrupts a turn; it rings
   a member whose turn is not running (agy's idle probe);
 - Codex coordinators get their rings queued into their own session (`codex
-  queue`), with ParkOnStop applied when one of their turns ends;
+  queue`), with ParkOnStop applied when one of their turns ends; while their
+  own model is out of quota the rings wait for its reset;
 - timers for members that asked for one (the monitor's cron, apiary only);
 - the web board (agy's swarm_board sidecar) on a local port.
 
@@ -45,6 +50,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -60,6 +66,7 @@ BIN = SCRIPTS / "swarm"
 HOOK = SCRIPTS / "hook"
 WEB_DIR = SKILL_DIR / "web"
 MAX_RUNNING = int(os.environ.get("APIARY_MAX_RUNNING", "16"))
+QUOTA_WATCH_S = float(os.environ.get("APIARY_QUOTA_WATCH", "5"))
 IDLE_EXIT_S = float(os.environ.get("APIARY_IDLE_EXIT", "120"))
 
 
@@ -93,11 +100,13 @@ def hook_prefix() -> str:
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(HOOK))}"
 
 
-def record_quota(harness: str, res: dict) -> None:
+def record_quota(harness: str, res: dict) -> dict | None:
+    """Keep the numbers a turn reported; returns them."""
+    rec = None
     if res.get("rate_limit"):
-        quota.record(harness, quota.from_claude(res["rate_limit"]))
+        rec = quota.from_claude(res["rate_limit"], res.get("rate_limit_t") or 0)
     if res.get("rate_limits"):
-        quota.record(harness, quota.from_codex(res["rate_limits"]))
+        rec = quota.from_codex(res["rate_limits"], res.get("rate_limits_t") or 0)
     if res.get("agy_usage"):
         rec = dict(res["agy_usage"])
         if res.get("quota") and rec.get("credits"):
@@ -106,7 +115,8 @@ def record_quota(harness: str, res: dict) -> None:
             rec["credits"] = False
             resets = [float(w.get("resets_at") or 0) for w in rec.get("windows") or [] if w["remaining"] <= 0]
             rec["credits_failed_until"] = max(resets or [0.0]) or time.time() + 5 * 3600
-        quota.record(harness, rec)
+    quota.record(harness, rec)
+    return rec
 
 
 class Supervisor:
@@ -120,6 +130,8 @@ class Supervisor:
         self.stop = False
         self.last_coord_queue = 0.0
         self.coord_turn: str | None = None
+        self.quota_watched = 0.0
+        self.agy_usage: threading.Thread | None = None
 
     # ------------------------------------------------------------- lifecycle
     def run(self) -> int:
@@ -153,27 +165,20 @@ class Supervisor:
         return 0
 
     def adopt(self) -> None:
-        """After a restart: keep tracking live worker processes; a turn that died
-        with the old supervisor ended in an error (CheckStop without blocking)."""
-        with self.sw.locked():
-            d = self.sw.load()
-            msgs = self.sw.messages()
-            head = self.sw.head()
-            reg = board.registry(msgs)
-            for n, m in d["members"].items():
-                if n == "coordinator" or board.is_killed(m):
-                    continue
-                pid = int(m.get("pid") or 0)
-                if pid and view.pid_alive(pid):
-                    self.procs[n] = {"pid": pid, "popen": None, "log": Path(m.get("turn_log", "")),
-                                     "kind": m.get("turn_kind", "resume"), "started": now()}
-                    log(f"adopted running turn of {n} (pid {pid})")
-                elif pid:  # (a rung member is working with no pid: that is not a turn)
-                    m["pid"] = 0
-                    m["nudges"] = []
-                    m["last_error"] = "turn interrupted by a supervisor restart"
-                    wake.check_stop(n, m, msgs, head, reg, can_block=False)
-            self.sw.save(d)
+        """After a restart: keep tracking live worker processes; a turn that ended
+        while no supervisor ran is settled from its log, like any other (its
+        conversation, its quota), and without a result it was interrupted."""
+        for n, m in self.sw.load()["members"].items():
+            pid = int(m.get("pid") or 0)  # (a rung member is working with no pid: that is not a turn)
+            if n == "coordinator" or board.is_killed(m) or not pid:
+                continue
+            p = {"pid": pid, "popen": None, "log": Path(m["turn_log"]) if m.get("turn_log") else None,
+                 "kind": m.get("turn_kind", "resume"), "started": now()}
+            if view.pid_alive(pid):
+                self.procs[n] = p
+                log(f"adopted running turn of {n} (pid {pid})")
+            else:
+                self.turn_ended(n, p, -1, unseen=True)
 
     # ------------------------------------------------------------- web board
     def start_web(self) -> None:
@@ -224,6 +229,7 @@ class Supervisor:
         self.reap()
         data = self.sw.load()
         self.enforce_kills(data)
+        self.watch_quota(data)
         self.schedule(data)
         self.notify_coordinator(data)
         if not live_workers(data) and not self.procs:
@@ -258,6 +264,48 @@ class Supervisor:
             except Exception:  # noqa: BLE001
                 log(f"turn_ended({n}) failed:\n" + traceback.format_exc())
 
+    # ------------------------------------------------------------- the reserve
+    def watch_quota(self, data: dict) -> None:
+        """Follow the quota of running turns, and have the step hook end them
+        once their plan is down to its reserve."""
+        if now() - self.quota_watched < QUOTA_WATCH_S:
+            return
+        self.quota_watched = now()
+        shared = {}
+        for n, p in self.procs.items():
+            m = data["members"].get(n) or {}
+            harness = models.harness_of(m)
+            lines = quota.reserve_lines(data, harness)
+            if not lines or board.is_killed(m):
+                continue
+            shared[n] = lines
+            ad = adapters.ADAPTERS.get(harness)
+            rec = ad.live_quota(p["log"], m.get("conversation_id") or "") if ad and p.get("log") else None
+            if rec and rec["t"] > p.get("quota_t", 0):
+                p["quota_t"] = rec["t"]
+                quota.record(harness, rec)
+            if harness == "agy" and not (self.agy_usage and self.agy_usage.is_alive()):
+                # its turns report nothing: `agy usage`, at most every AGY_REFRESH_S, takes seconds
+                self.agy_usage = threading.Thread(target=quota._refresh_agy, daemon=True)
+                self.agy_usage.start()
+        for n, lines in shared.items():
+            m = data["members"][n]
+            pause = None if m.get("quota_stop") else quota.reserve_pause(m.get("model") or "", lines, now())
+            if pause:
+                with self.sw.edit() as d:
+                    d["members"][n]["quota_stop"] = pause
+                    self.tell_weekly(d, pause)
+                log(f"{n}: {pause['left']:.0%} of the quota is left; its turn ends after this step")
+
+    @staticmethod
+    def tell_weekly(d: dict, pause: dict) -> None:
+        """A weekly reserve holds workers for days: the coordinator hears of it, once per reset."""
+        if not pause.get("weekly") or abs(float(d.get("weekly_told") or 0) - pause["until"]) < 3600:
+            return
+        d["weekly_told"] = pause["until"]
+        d["members"]["coordinator"].setdefault("notices", []).append(texts.quota_weekly(
+            pause["left"], pause["model"].partition(":")[0], quota.format_time(pause["until"])))
+
     # ------------------------------------------------------------- waking
     def schedule(self, data: dict) -> None:
         running = len(self.procs)
@@ -273,8 +321,19 @@ class Supervisor:
                 return
             if float(m.get("backoff_until") or 0) > now():
                 continue
+            if wake.quota_hold(m, models.join(*models.run_model(m)), now()):
+                continue
             reason = self.due(m)
             if reason:
+                harness, bare = models.run_model(m)
+                pause = quota.reserve_pause(models.join(harness, bare), quota.reserve_lines(data, harness), now())
+                if pause:
+                    with self.sw.edit() as d:
+                        d["members"][n]["quota_pause"] = pause
+                        self.tell_weekly(d, pause)
+                    log(f"{n}: {pause['left']:.0%} of the quota is left; it is paused until "
+                        f"{quota.format_time(pause['until'])}")
+                    continue
                 self.start_turn(n, reason)
                 running += 1
 
@@ -285,6 +344,8 @@ class Supervisor:
             return "start"
         if m.get("revive"):
             return "revive"
+        if m.get("quota_pause"):  # it ran out (schedule holds the member until then)
+            return "quota"
         if m.get("rings") or m.get("nudges"):
             return "ring"
         t = m.get("tick")
@@ -300,7 +361,8 @@ class Supervisor:
             return m.get("notice") or texts.model_switch_notice("coordinator", m.get("model") or "")
         if reason == "tick":
             return (m.get("tick") or {}).get("prompt") or "[monitor] tick"
-        return "\n".join(texts.ring(s) for s in sorted(set(rings)))
+        lines = [texts.quota_resumed(m.get("model") or "")] if reason == "quota" else []
+        return "\n".join(lines + [texts.ring(s) for s in sorted(set(rings))])
 
     def start_turn(self, n: str, reason: str) -> None:
         sw = self.sw
@@ -317,19 +379,10 @@ class Supervisor:
                 sw.save(data)
                 return
             harness, bare = models.run_model(m)
-            run_name = models.join(harness, bare)
-            if reason == "tick" and m.get("tick"):
+            if reason in ("tick", "quota") and m.get("tick"):  # the resume stands in for missed ticks
                 m["tick"]["next"] = now() + float(m["tick"].get("every", 180))
-            paused = isinstance(m.get("quota_pause"), dict)
-            if reason in ("ring", "tick") and wake.sit_out_for_quota(m, run_name, head):
-                # sitOutForQuota: the turn ends at once (terminate), the stop is not a wait end
-                wake.take_rings(m)
-                wake.check_stop(n, m, msgs, head, reg, can_block=False)
-                sw.save(data)
-                log(f"{n}: sits out its quota pause (board still at #{head}, model {run_name})")
-                return
-            if paused:
-                m.pop("quota_pause", None)
+            pause = m.pop("quota_pause", None)
+            if pause:
                 log(f"{n} resumes after its quota pause")
             fresh = not m.get("started")
             kind = ("fork" if m.get("fork_src") else "start") if fresh else "resume"
@@ -384,6 +437,8 @@ class Supervisor:
             except OSError as e:
                 m["last_error"] = f"could not start {argv[0]}: {e}"
                 m["backoff_until"] = now() + 60
+                if pause:
+                    m["quota_pause"] = pause
                 for s in rings:  # not delivered: keep them
                     wake.record_ring(m, wake.Ring(n, conv, s, False))
                 sw.save(data)
@@ -397,13 +452,14 @@ class Supervisor:
             sw.save(data)
         log(f"{n}: turn {turn} ({kind}, {reason}) pid {p.pid}")
 
-    def turn_ended(self, n: str, p: dict, rc: int) -> None:
+    def turn_ended(self, n: str, p: dict, rc: int, unseen: bool = False) -> None:
+        """Settle a turn from its log. unseen: it ended while no supervisor ran."""
         sw = self.sw
         m0 = sw.load()["members"].get(n, {})
         harness = models.harness_of(m0)
         ad = adapters.ADAPTERS.get(harness)
         res = ad.parse(p["log"]) if ad and p.get("log") else {"session_id": "", "error": "", "quota": False}
-        record_quota(harness, res)
+        rec = record_quota(harness, res)
         with sw.locked():
             d = sw.load()
             m = d["members"][n]
@@ -421,22 +477,31 @@ class Supervisor:
                 log(f"{n}: turn ended after kill (rc {rc})")
                 return
             ended_by_hook = m.get("wait_ended") == WAIT_CONSUMED or bool(m.get("self_switch"))
-            failed = not ended_by_hook and (bool(res.get("error")) or (rc not in (0, None, -1)
-                                                                        and not res.get("result")))
+            interrupted = unseen and not res.get("result")
+            failed = not ended_by_hook and (bool(res.get("error")) or interrupted or
+                                            (rc not in (0, None, -1) and not res.get("result")))
             msgs = sw.messages()
             head = sw.head()
             reg = board.registry(msgs)
             m["nudges"] = []  # mid-turn nudges: ParkOnStop / the hooks covered them
             how = "ended"
+            stop = m.pop("quota_stop", None) or {}
             if m.get("self_switch"):
                 how = "ended on its own model switch"  # no park: it resumes on the new model
+            elif stop.pop("done", False) and not res.get("quota"):
+                m["quota_pause"], m["failures"], m["last_error"] = stop, 0, ""
+                wake.check_stop(n, m, msgs, head, reg, can_block=False)
+                how = f"ended to keep the quota reserve; paused until {quota.format_time(stop['until'])}"
             elif failed:
-                m["failures"] = int(m.get("failures") or 0) + 1
-                m["last_error"] = (res.get("error") or f"exit code {rc}")[:500]
+                m["last_error"] = (res.get("error") or ("turn interrupted by a supervisor restart" if interrupted
+                                                        else f"exit code {rc}"))[:500]
                 if res.get("quota"):
-                    m["quota_pause"] = {"head": head, "model": m.get("model") or ""}
-                    log(f"{n} ran out of quota; it sits out until the swarm moves past #{head}")
-                if not m.get("started") and m.get("fork_src") and m["failures"] >= 2:
+                    q = m["quota_pause"] = quota.pause(m.get("model") or "", rec, m["last_error"], now())
+                    log(f"{n} ran out of quota; it is paused until {quota.format_time(q['until'])}"
+                        + (" (no reset time given: a probe)" if q.get("probe") else ""))
+                else:
+                    m["failures"] = int(m.get("failures") or 0) + 1
+                if not m.get("started") and m.get("fork_src") and int(m.get("failures") or 0) >= 2:
                     m["fork_src"] = ""  # give up forking; start fresh next time
                 wake.check_stop(n, m, msgs, head, reg, can_block=False)
                 how = "failed"
@@ -478,25 +543,29 @@ class Supervisor:
                     wake.record_ring(cc, wake.Ring("coordinator", conv, pos, False))
                 sw.save(d)
                 c = cc
-        if not (c.get("rings") or c.get("nudges")):
+        if not (c.get("rings") or c.get("nudges") or c.get("notices")):
             return
-        last_ring = max((c.get("rings") or []) + (c.get("nudges") or []))
+        last_ring = max((c.get("rings") or []) + (c.get("nudges") or []), default=0)
         post = next((x for x in sw.messages() if x["seq"] == last_ring), None)
         if post and now() - parse_board_time(post.get("time")) < 2 or now() - self.last_coord_queue < 5:
             return  # let a burst land; do not flood
+        from .tools import coordinator_out_until, coordinator_quota_line
         if adapters.codex_idle(conv) is False:
-            if not c.get("rings"):
+            if c.get("nudges") and not c.get("rings"):
                 with sw.edit() as d:  # a nudge never interrupts a turn
                     d["members"]["coordinator"]["nudges"] = []
             return  # mid-turn: a ring waits for the turn to end
-        from .tools import coordinator_quota_line
+        if coordinator_out_until(c) > now():
+            self.last_coord_queue = now()  # look again in a few seconds
+            return  # the turn would fail on quota and the rings with it: they wait for the reset
         with sw.locked():
             d = sw.load()
             cc = d["members"]["coordinator"]
             msgs = sw.messages()
             head = sw.head()
             rings, nudges = wake.take_rings(cc)
-            lines = [texts.ring(s) for s in sorted(set(rings + nudges))]
+            notices = cc.pop("notices", [])
+            lines = [texts.ring(s) for s in sorted(set(rings + nudges))] + notices
             q = coordinator_quota_line(sw, cc)
             if q:
                 lines.append(q)
@@ -508,6 +577,8 @@ class Supervisor:
             with sw.edit() as d:
                 for s in rings:
                     wake.record_ring(d["members"]["coordinator"], wake.Ring("coordinator", conv, s, False))
+                if notices:
+                    d["members"]["coordinator"].setdefault("notices", [])[:0] = notices
         self.last_coord_queue = now()
         log(f"coordinator: queued wake ({'ok' if ok else 'failed: ' + out})")
 

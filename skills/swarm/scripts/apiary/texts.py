@@ -41,6 +41,16 @@ QUOTA_LOW = ("[quota] model {model} is low on quota ({remaining} remaining, rese
 QUOTA_LOW_NO_RESET = ("[quota] model {model} is low on quota ({remaining} remaining) — check "
                       "swarm{{action:\"models\"}} or switch models with swarm{{action:\"model\"}}.")
 
+# apiary: a pause that ran out resumes the member (wake.quota_hold)
+QUOTA_RESUMED = ("[quota] You were paused because the model {model} ran out of quota or came close to it; it should "
+                 "be available again. If your assignment is unfinished, carry on with it where you left off; otherwise call "
+                 "swarm_wait.")
+QUOTA_PAUSED = "[quota] paused for quota: {members}. They resume by themselves then."
+# the reserve reached on a weekly limit: days, so the user decides
+QUOTA_WEEKLY = ("[quota] {left} of the {harness} plan's weekly quota is left, so the workers on it are paused until "
+                "{resets}. Tell the user and let them choose: wait for the reset, or let the workers use the rest "
+                "(swarm reserve --weekly 0).")
+
 # ---- stop hook and wait check hook
 PARK_GUARD_WORKING = "[board] new messages call on you; read_board before ending your turn"
 PARK_GUARD_PARKED = "[board] new messages arrived; read_board before waiting again"
@@ -90,6 +100,19 @@ def quota_low(model: str, remaining: str, resets: str) -> str:
     return QUOTA_LOW_NO_RESET.format(model=model, remaining=remaining)
 
 
+def quota_resumed(model: str) -> str:
+    return QUOTA_RESUMED.format(model=model)
+
+
+def quota_weekly(left: float, harness: str, resets: str) -> str:
+    return QUOTA_WEEKLY.format(left=f"{left:.0%}", harness=harness, resets=resets)
+
+
+def quota_paused(members: dict[str, str]) -> str:
+    """members: name -> when its pause ends."""
+    return QUOTA_PAUSED.format(members=", ".join(f"{n} until {t}" for n, t in members.items()))
+
+
 # ---- the worker prompt's channels paragraph
 WORKER_CHANNELS = """
 Channels:
@@ -122,6 +145,7 @@ def worker_channels_paragraph(channels) -> str:
 # The reason a harness hook gives when it ends a worker's turn (agy's wait
 # check hook terminates the execution; nothing is shown to the model).
 WAIT_ENDED = "swarm_wait ended the turn"
+RESERVE_ENDED = "paused to keep the rest of the plan's quota for the coordinator"
 SELF_SWITCH_ENDED = "your model switch ended the turn"
 # A Claude Code coordinator is woken only by its background swarm_wait (agy
 # rings the conversation itself): said once per head when it ends a turn with

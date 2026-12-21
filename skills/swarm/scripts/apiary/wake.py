@@ -20,7 +20,7 @@ store.Swarm.append under the swarm lock):
 Turn-boundary rules, used by the supervisor and the harness hooks (hooks.py):
 `nudge` (the head hook, at a turn start and after every step), `park_on_stop`
 (a turn ended), `check_stop` (a turn ended by an error or a forced stop) and
-`sit_out_for_quota`.
+`quota_hold`.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from . import board as B
+from . import quota
 from .texts import PARK_GUARD_PARKED, PARK_GUARD_WORKING
 
 WORKING = "working"
@@ -320,15 +321,13 @@ def check_stop(name: str, m: dict, msgs: list[dict], head: int, reg: dict,
     return ""
 
 
-def sit_out_for_quota(m: dict, model: str, head: int) -> bool:
-    """sitOutForQuota / movedSince: a member whose turn
-    failed on quota sits a turn out unless its model changed or the board moved
-    past the head it paused at. Clears the pause when it moved; returns True
-    when the turn must sit out."""
+def quota_hold(m: dict, model: str, now: float) -> bool:
+    """Whether a member paused on quota stays asleep: its model is unchanged
+    and the pause has not run out. Its rings wait on its row meanwhile.
+
+    agy's sitOutForQuota ends the pause when the board moves instead. Here that
+    lost twice: each post reran every paused worker into the same limit, and a
+    quiet board left them asleep after the reset."""
     p = m.get("quota_pause")
-    if not isinstance(p, dict):
-        return False
-    if (p.get("model") or "") != model or head > int(p.get("head") or 0):
-        m.pop("quota_pause", None)
-        return False
-    return True
+    return isinstance(p, dict) and (p.get("model") or "") == model and \
+        now < float(p.get("until") or 0) + quota.RESET_GRACE_S and not quota.lifted(p, now)

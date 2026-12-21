@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/swarm/scripts"))
 
-from apiary import adapters, supervisor  # noqa: E402
+from apiary import adapters, manage, supervisor, tools  # noqa: E402
 from tests.test_tools import Base  # noqa: E402
 
 
@@ -61,6 +61,18 @@ class CodexCoordinator(Base):
         self.assertEqual(len(self.queued), 1)
 
 
+    def test_rings_wait_while_its_model_is_out_of_quota(self):
+        self.text("swarm_wait", "--since", "1")
+        self.j("post_message", "--text", "@coordinator ready", member="w")
+        sup = supervisor.Supervisor(self.sw())
+        with mock.patch.object(tools, "coordinator_out_until", return_value=time.time() + 3600):
+            sup.notify_coordinator(self.sw().load())
+        self.assertEqual((self.queued, self.roster()["coordinator"]["rings"]), ([], [2]))
+        sup.last_coord_queue = 0
+        sup.notify_coordinator(self.sw().load())
+        self.assertEqual(len(self.queued), 1)
+
+
 class Adopt(Base):
     def test_only_a_dead_turn_is_an_interrupted_turn(self):
         self.add("a")
@@ -76,6 +88,186 @@ class Adopt(Base):
                          (0, "mentions", "turn interrupted by a supervisor restart"))
         self.assertEqual((b["wake_mode"], b["rings"]), ("working", [2]))
         self.assertNotIn("last_error", b)
+
+
+    def test_a_turn_that_ended_unseen_is_settled_from_its_log(self):
+        import os
+        for n in ("done", "out"):
+            self.add(n)
+        os.environ["SWARM_ID"] = self.sw().id
+        logs = self.sw().logs
+        (logs / "done.1.log").write_text("SESSION s-done\nRESULT ok\n")
+        (logs / "out.1.log").write_text("SESSION s-out\nERROR You've hit your 5-hour limit\n")
+        with self.sw().edit() as d:
+            for n in ("done", "out"):
+                d["members"][n].update({"pid": 999999, "turns": 1, "wake_mode": "working",
+                                        "turn_log": str(logs / f"{n}.1.log")})
+        with mock.patch.object(supervisor, "log"):
+            supervisor.Supervisor(self.sw()).adopt()
+        done, out = self.roster()["done"], self.roster()["out"]
+        self.assertEqual((done["started"], done["last_error"]), (True, ""))
+        # its conversation exists: the next turn resumes it instead of starting it again
+        self.assertTrue(out["started"])
+        self.assertTrue(out["quota_pause"]["probe"])
+
+
+class QuotaPause(Base):
+    """A turn that fails on quota pauses its member until the reset, on every harness."""
+
+    def fail(self, harness, model, res):
+        import os
+        self.add("w")
+        os.environ["SWARM_ID"] = self.sw().id
+        os.environ["APIARY_NO_QUOTA_REFRESH"] = "1"
+        with self.sw().edit() as d:
+            d["members"]["w"].update({"harness": harness, "model": model, "desired_model": model, "turns": 1,
+                                      "wake_mode": "working"})
+
+        class _Ad(adapters.FakeAdapter):
+            def parse(self, log):
+                return {"session_id": "s1", "error": "limit", "quota": True, **res}
+
+            def argv(self, **kw):
+                return ["true"]
+
+        self.t = time.time()
+        for p in (mock.patch.dict(adapters.ADAPTERS, {harness: _Ad("x")}), mock.patch.object(supervisor, "log"),
+                  mock.patch.object(supervisor, "now", side_effect=lambda: self.t)):
+            p.start()
+            self.addCleanup(p.stop)
+        sup = supervisor.Supervisor(self.sw())
+        sup.turn_ended("w", {"log": Path("x")}, 1)
+        return sup
+
+    def check(self, sup, reset):
+        w = self.roster()["w"]
+        self.assertAlmostEqual(w["quota_pause"]["until"], reset, delta=2)
+        self.assertEqual(int(w.get("failures") or 0), 0)
+        # posts naming it do not run it into the limit again; they are kept
+        for text in ("@w go on", "@w hello?"):
+            self.j("post_message", "--text", text)
+            sup.schedule(self.sw().load())
+        self.assertEqual((sup.procs, self.roster()["w"]["rings"]), ({}, [2]))
+        # the reset resumes it, with what it missed
+        self.t = reset + supervisor.quota.RESET_GRACE_S + 3
+        sup.schedule(self.sw().load())
+        sup.procs.pop("w")["popen"].wait()
+        w = self.roster()["w"]
+        self.assertNotIn("quota_pause", w)
+        self.assertEqual((w["turns"], w["rings"]), (2, []))
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertTrue(prompt.startswith(f"[quota] You were paused because the model {w['model']} ran out"))
+        self.assertIn("\n[swarm] new board message #2", prompt)
+
+    def test_claude(self):
+        reset = time.time() + 3000
+        info = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset,
+                "unifiedWindows": {"five_hour": {"utilization": 1, "resetsAt": reset, "status": "rejected"}}}
+        self.check(self.fail("claude", "claude:opus", {"rate_limit": info}), reset)
+
+    def test_codex(self):
+        reset = time.time() + 3000
+        rl = {"limit_id": "codex", "secondary": {"used_percent": 100.0, "window_minutes": 10080, "resets_at": reset},
+              "credits": {"has_credits": True, "balance": "5"}}
+        self.check(self.fail("codex", "codex:gpt-6-luna", {"rate_limits": rl}), reset)
+
+    def test_agy(self):
+        # no usage numbers: agy's own words
+        self.check(self.fail("agy", "agy:gemini-4-neon-high",
+                             {"error": "Individual quota reached. Resets in 50m0s."}), time.time() + 3000)
+
+    def test_naming_the_same_model_retries_now(self):
+        reset = time.time() + 3000
+        info = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset}
+        sup = self.fail("fake", "fake:a", {"rate_limit": info})
+        with mock.patch.object(manage.view, "supervisor_alive", return_value=True):
+            row = [m for m in self.j("swarm", "status")["members"] if m["name"] == "w"][0]
+            self.assertEqual(row["state"], "paused")
+            self.assertEqual(row["resumes"], supervisor.quota.format_time(reset))
+            self.assertIn(f"paused until {row['resumes']}", self.text("read_board", "--status"))
+        self.assertIn("is out of quota until", self.err("swarm", "add", "--name", "x", "--model", "fake:a",
+                                                        "--brief", "b"))
+        self.j("swarm", "model", "--name", "w", "--model", "fake:a")
+        sup.schedule(self.sw().load())
+        sup.procs.pop("w")["popen"].wait()
+        self.assertEqual(self.roster()["w"]["turns"], 2)
+
+
+class Reserve(Base):
+    """Workers on the coordinator's plan leave the end of its quota to it."""
+
+    def setUp(self):
+        import os
+        super().setUp()
+        self.add("w")
+        os.environ["SWARM_ID"] = self.sw().id
+        with self.sw().edit() as d:
+            d["members"]["coordinator"].update({"harness": "fake", "model": "fake:a"})
+            d["members"]["w"].update({"model": "fake:a", "desired_model": "fake:a"})
+        for p in (mock.patch.object(supervisor, "log"),
+                  mock.patch.object(adapters.FakeAdapter, "argv", lambda *a, **kw: ["true"])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.sup = supervisor.Supervisor(self.sw())
+
+    def report(self, five, week=0.1):
+        self.reset = int(time.time()) + 3000
+        supervisor.quota.record("fake", supervisor.quota.from_claude({"unifiedWindows": {
+            "five_hour": {"utilization": five, "resetsAt": self.reset},
+            "seven_day": {"utilization": week, "resetsAt": self.reset + 90000}}}))
+
+    def test_nothing_starts_under_the_reserve(self):
+        self.report(0.96)
+        self.sup.schedule(self.sw().load())
+        w = self.roster()["w"]
+        self.assertEqual((self.sup.procs, w["quota_pause"]["until"]), ({}, self.reset))
+        self.assertNotIn("notices", self.roster()["coordinator"])
+        self.assertIn("swarm reserve --percent 0", self.err("swarm", "model", "--name", "w", "--model", "fake:a"))
+        with mock.patch.object(manage.view, "supervisor_alive", return_value=True):
+            row = [m for m in self.j("swarm", "status")["members"] if m["name"] == "w"][0]
+        self.assertEqual((row["state"], row["paused_for"]), ("paused", "the quota reserve (swarm reserve)"))
+        self.assertEqual(self.j("swarm", "reserve", "--percent", "2%"),
+                         {"status": "set", "reserve": {"fake": {"percent": 2.0, "weekly": 2.0}}})
+        self.sup.schedule(self.sw().load())
+        self.sup.procs.pop("w")["popen"].wait()
+        self.assertTrue((self.sw().logs / "w.1.in").read_text().startswith("You have just started."))
+
+    def test_other_plans_are_not_held(self):
+        with self.sw().edit() as d:
+            d["members"]["coordinator"]["harness"] = "claude"
+        self.report(0.96)
+        self.sup.schedule(self.sw().load())
+        self.sup.procs.pop("w")["popen"].wait()
+
+    def test_settings_are_checked(self):
+        self.assertEqual(self.j("swarm", "reserve"), {"reserve": {"fake": {"percent": 5.0, "weekly": 2.0}}})
+        self.assertIn("0 (off) to 50", self.err("swarm", "reserve", "--percent", "95"))
+        self.assertIn("unknown harness", self.err("swarm", "reserve", "--harness", "nope"))
+        self.assertIn("only @coordinator", self.err("swarm", "reserve", "--percent", "0", member="w"))
+
+    def test_a_weekly_reserve_is_told_once(self):
+        self.add("v")
+        with self.sw().edit() as d:
+            d["members"]["v"].update({"model": "fake:a", "desired_model": "fake:a"})
+        self.report(0.5, week=0.98)
+        self.sup.schedule(self.sw().load())
+        self.assertEqual(len(self.roster()["coordinator"]["notices"]), 1)
+        out = self.text("swarm_wait", "--since", "2", "--timeout", "5")
+        self.assertIn("[quota] 2% of the fake plan's weekly quota is left", out)
+        self.assertNotIn("[timeout]", out)
+        self.assertNotIn("notices", self.roster()["coordinator"])
+
+    def test_a_wait_with_only_paused_workers_times_out_once(self):
+        self.report(0.96)
+        self.sup.schedule(self.sw().load())
+        with mock.patch.object(tools.view, "supervisor_alive", return_value=True):
+            self.assertIn("paused for quota: w until", self.text("swarm_wait", "--since", "1", "--timeout", "1"))
+        sw, stop = self.sw(), {"flag": False}
+        import threading
+        threading.Timer(1.5, lambda: stop.__setitem__("flag", True)).start()
+        t0 = time.time()
+        tools._block(sw, "coordinator", 1, 0, t0, stop, 1)
+        self.assertGreater(time.time() - t0, 1)  # held until it was stopped
 
 
 class AgyTurn(Base):

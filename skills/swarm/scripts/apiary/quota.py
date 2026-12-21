@@ -21,6 +21,18 @@ account on both, not per swarm) in <state root>/quota.json:
 The binding window is the one with the least remaining. A window whose reset
 time has passed is dropped (its numbers are stale). Overage (Claude) and
 credits (Codex) play agy's "AI credits": no low-quota warning, no refusal.
+
+Every record carries the time the harness reported its numbers, not the time
+they were read: a long turn's last numbers are older than another turn's
+rejection that was read first.
+
+A worker whose turn failed on quota is paused (`pause`, on its row as
+`quota_pause`) until the used-up windows reset; wake.quota_hold and the
+supervisor keep it asleep until then and resume it.
+
+The reserve: workers on the coordinator's plan are paused the same way a
+little before the limit, so that the coordinator and the user can still work
+(`reserve_lines`, `reserve_pause`). Credits that pay switch it off.
 """
 
 from __future__ import annotations
@@ -30,12 +42,21 @@ import fcntl
 import glob
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 LOW_FRACTION = 0.2  # isLowQuota: 0.2f
 FAMILIES = ("opus", "sonnet", "haiku", "fable")
+RESET_GRACE_S = float(os.environ.get("APIARY_QUOTA_GRACE", "30"))  # resume this long after a reset
+# the reserve in percent, (5-hour, weekly); agy's numbers are minutes old when read
+RESERVE = (5.0, 2.0)
+RESERVE_AGY = (10.0, 2.0)
+PROBE_S = 900.0  # the harness named no reset time: try again after this
+# agy's "Resets in 2h30m18s."
+RESETS_IN_RE = re.compile(r"resets? in\s+((?:\d+\s*[dhms]\s*)+)", re.I)
 
 
 @dataclass
@@ -46,7 +67,7 @@ class Quota:
 
 
 # ---------------------------------------------------------------- signals
-def from_claude(info: dict) -> dict | None:
+def from_claude(info: dict, t: float = 0) -> dict | None:
     """A Claude `rate_limit_event.rate_limit_info` -> a harness record."""
     if not isinstance(info, dict):
         return None
@@ -62,11 +83,11 @@ def from_claude(info: dict) -> dict | None:
         windows.append({"name": info.get("rateLimitType") or "limit", "remaining": 0.0,
                         "resets_at": float(info.get("resetsAt") or 0)})
     credits = bool(info.get("isUsingOverage")) or info.get("overageStatus") in ("allowed", "allowed_warning")
-    return {"t": time.time(), "windows": windows, "credits": credits,
+    return {"t": t or time.time(), "windows": windows, "credits": credits,
             "rejected": info.get("status") == "rejected"}
 
 
-def from_codex(rl: dict) -> dict | None:
+def from_codex(rl: dict, t: float = 0) -> dict | None:
     """A Codex rollout `rate_limits` object -> a harness record."""
     if not isinstance(rl, dict):
         return None
@@ -88,22 +109,20 @@ def from_codex(rl: dict) -> dict | None:
     except (TypeError, ValueError):
         balance = 0.0
     credits = bool(cr.get("unlimited")) or (bool(cr.get("has_credits")) and balance > 0)
-    return {"t": time.time(), "windows": windows, "credits": credits}
+    return {"t": t or time.time(), "windows": windows, "credits": credits}
 
 
-def _rfc3339(s: str) -> float:
-    if not s:
-        return 0.0
+def rfc3339(s: str) -> float:
+    """An RFC 3339 time as unix seconds, 0 when there is none."""
     try:
-        import calendar
-        return float(calendar.timegm(time.strptime(s.rstrip("Z").split(".")[0], "%Y-%m-%dT%H:%M:%S")))
-    except ValueError:
+        t = datetime.fromisoformat(s)
+    except (TypeError, ValueError):
         return 0.0
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def _words(text: str) -> set[str]:
     """Lowercase words, numbers dropped ("Gemini 4 Neon" -> {gemini, neon})."""
-    import re
     return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if w and not w.replace(".", "").isdigit()}
 
 
@@ -125,7 +144,6 @@ def from_agy(data: dict, catalog: list[tuple[str, str]] | None = None, credits: 
     groups = (((data.get("command") or {}).get("data") or {}).get("groups")) or data.get("groups")
     if not isinstance(groups, list):
         return None
-    import re
     windows = []
     for g in groups:
         if not isinstance(g, dict):
@@ -146,7 +164,7 @@ def from_agy(data: dict, catalog: list[tuple[str, str]] | None = None, credits: 
                 continue
             w = {"name": f"{g.get('name', '')}: {b.get('name') or b.get('window') or b.get('id')}",
                  "remaining": max(0.0, min(1.0, float(b["remaining_fraction"]))),
-                 "resets_at": _rfc3339(str(b.get("reset_time") or ""))}
+                 "resets_at": rfc3339(str(b.get("reset_time") or ""))}
             if models:
                 w["models"] = models
             elif prefixes:
@@ -215,30 +233,33 @@ def record(harness: str, rec: dict | None) -> None:
         os.replace(tmp, _store())
 
 
-_refreshed: set[str] = set()
+CODEX_REFRESH_S = 60.0  # the supervisor lives for hours: read the rollouts again
+_refreshed: dict[str, float] = {}
 
 
-def latest_codex_rate_limits() -> dict | None:
-    """The newest `rate_limits` in the newest Codex rollout on this machine."""
+def latest_codex_rate_limits() -> tuple[dict | None, float]:
+    """The newest `rate_limits` in the newest Codex rollout on this machine,
+    and when Codex reported it."""
     base = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
     days = sorted(glob.glob(os.path.join(base, "sessions", "*", "*", "*")))[-2:]
     files = [f for d in days for f in glob.glob(os.path.join(d, "rollout-*.jsonl"))]
     for path in sorted(files, key=lambda f: os.path.getmtime(f), reverse=True)[:3]:
-        rl = rollout_rate_limits(path)
+        rl, t = rollout_rate_limits(path)
         if rl:
-            return rl
-    return None
+            return rl, t
+    return None, 0.0
 
 
-def rollout_rate_limits(path: str) -> dict | None:
-    """The last `rate_limits` object in a Codex rollout (read from its tail)."""
+def rollout_rate_limits(path: str) -> tuple[dict | None, float]:
+    """The last `rate_limits` object in a Codex rollout (read from its tail),
+    and the time of its line (0 when it has none)."""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 400_000))
             lines = f.read().decode(errors="replace").splitlines()
     except OSError:
-        return None
+        return None, 0.0
     for ln in reversed(lines):
         if '"rate_limits"' not in ln:
             continue
@@ -248,8 +269,8 @@ def rollout_rate_limits(path: str) -> dict | None:
             continue
         rl = (j.get("payload") or {}).get("rate_limits") or j.get("rate_limits")
         if isinstance(rl, dict):
-            return rl
-    return None
+            return rl, rfc3339(j.get("timestamp"))
+    return None, 0.0
 
 
 AGY_REFRESH_S = 300.0  # `agy usage` costs a few seconds: at most every 5 minutes
@@ -275,15 +296,13 @@ def _refresh(harness: str) -> None:
     if harness == "agy":
         _refresh_agy()
         return
-    if harness in _refreshed:
+    if harness != "codex" or os.environ.get("APIARY_NO_QUOTA_REFRESH") or \
+            time.time() - _refreshed.get(harness, 0) < CODEX_REFRESH_S:
         return
-    _refreshed.add(harness)
-    if harness == "codex" and not os.environ.get("APIARY_NO_QUOTA_REFRESH"):
-        rl = latest_codex_rate_limits()
-        if rl:
-            rec = from_codex(rl)
-            # the rollout's own time is unknown; it is at least as new as a worker's last turn
-            record("codex", rec)
+    _refreshed[harness] = time.time()
+    rl, t = latest_codex_rate_limits()
+    if rl:
+        record("codex", from_codex(rl, t))
 
 
 # ---------------------------------------------------------------- lookup
@@ -307,16 +326,114 @@ def lookup(sw, model: str, now: float | None = None) -> Quota | None:
     if not harness:
         return None
     _refresh(harness)
-    rec = load().get(harness)
-    if not rec:
-        return None
-    now = time.time() if now is None else now
-    ws = [w for w in rec.get("windows") or []
-          if _applies(w, bare) and (not w.get("resets_at") or w["resets_at"] > now)]
+    return _binding(load().get(harness), bare, time.time() if now is None else now)
+
+
+def _live_windows(rec: dict | None, bare: str, now: float) -> list[dict]:
+    return [w for w in (rec or {}).get("windows") or []
+            if _applies(w, bare) and (not w.get("resets_at") or w["resets_at"] > now)]
+
+
+def _binding(rec: dict | None, bare: str, now: float) -> Quota | None:
+    ws = _live_windows(rec, bare, now)
     if not ws:
         return None
     w = min(ws, key=lambda x: x["remaining"])
     return Quota(float(w["remaining"]), float(w.get("resets_at") or 0) or None, bool(rec.get("credits")))
+
+
+# ---------------------------------------------------------------- the pause
+def pause(model: str, rec: dict | None, error: str, now: float | None = None) -> dict:
+    """The pause of a worker whose turn on `model` failed on quota: until every
+    used-up window of the model in the turn's own record has reset, else until
+    the time the error names, else a probe after PROBE_S. `windows` says the
+    record showed the limit, so a newer record can show it lifted."""
+    now = time.time() if now is None else now
+    bare = model.partition(":")[2]
+    resets = [w["resets_at"] for w in _live_windows(rec, bare, now) if w["remaining"] <= 0 and w.get("resets_at")]
+    if resets:
+        return {"model": model, "t": now, "until": max(resets), "windows": True}
+    m = RESETS_IN_RE.search(error or "")
+    if m:
+        unit = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        wait = sum(int(n) * unit[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", m[1], re.I))
+        return {"model": model, "t": now, "until": now + wait}
+    return {"model": model, "t": now, "until": now + PROBE_S, "probe": True}
+
+
+def lifted(p: dict, now: float | None = None) -> bool:
+    """Whether numbers reported after the pause began show quota left (a reset
+    came early). Credits do not count: the turn failed whatever they claimed."""
+    if not p.get("windows"):
+        return False
+    now = time.time() if now is None else now
+    harness, _, bare = str(p.get("model") or "").partition(":")
+    rec = load().get(harness) or {}
+    if float(rec.get("t") or 0) <= float(p.get("t") or 0):
+        return False
+    q = _binding(rec, bare, now)
+    if q is None or q.remaining <= 0:
+        return False
+    return not p.get("lines") or reserve_pause(str(p["model"]), p["lines"], now) is None
+
+
+# ---------------------------------------------------------------- the reserve
+def is_weekly(window: str) -> bool:
+    """Whether a window lasts days (Claude `seven_day...`, agy `Weekly ...`,
+    Codex `... (10080 min)`), not hours."""
+    low = window.lower()
+    m = re.search(r"\((\d+) min\)", low)
+    return int(m[1]) >= 1440 if m else "seven_day" in low or "week" in low
+
+
+def reserve_settings(data: dict, harness: str) -> tuple[float, float]:
+    """(5-hour, weekly) percent kept from the workers on `harness`."""
+    r = data.get("reserve") or {}
+    five, week = RESERVE_AGY if harness == "agy" else RESERVE
+    return float(r.get("percent", five)), float(r.get("weekly", week))
+
+
+def reserve_harnesses(data: dict) -> list[str]:
+    """The harnesses whose plan is kept from running dry: the coordinator's,
+    unless `swarm reserve --harness` names them."""
+    named = (data.get("reserve") or {}).get("harnesses")
+    own = (data["members"].get("coordinator") or {}).get("harness")
+    return named if named is not None else [own] if own else []
+
+
+def reserve_lines(data: dict, harness: str) -> list[float] | None:
+    """The fractions left at which workers on `harness` pause, None = never."""
+    if harness not in reserve_harnesses(data):
+        return None
+    lines = [x / 100 for x in reserve_settings(data, harness)]
+    return lines if any(lines) else None
+
+
+def reserve_pause(model: str, lines: list[float] | None, now: float | None = None) -> dict | None:
+    """The pause of a worker on `model` once the numbers last recorded are at
+    or under the reserve, else None."""
+    if not lines:
+        return None
+    now = time.time() if now is None else now
+    harness, _, bare = model.partition(":")
+    rec = load().get(harness)
+    if not rec or rec.get("credits"):
+        return None
+    hit = [w for w in _live_windows(rec, bare, now) if w.get("resets_at") and lines[is_weekly(w["name"])]
+           and round(w["remaining"], 4) <= lines[is_weekly(w["name"])]]
+    if not hit:
+        return None
+    last = max(hit, key=lambda w: w["resets_at"])
+    return {"model": model, "t": now, "until": last["resets_at"], "windows": True, "lines": lines,
+            "weekly": is_weekly(last["name"]), "left": last["remaining"]}
+
+
+def out_until(model: str) -> float:
+    """When a session on `model` can run again (0 = it can now, or unknown)."""
+    q = lookup(None, model)
+    if not exhausted(q) or can_use_credits(q):
+        return 0.0
+    return q.resets_at + RESET_GRACE_S
 
 
 def _reset_valid(q: Quota, now: float) -> bool:
@@ -346,9 +463,11 @@ def format_remaining(q: Quota) -> str:
 
 def format_resets(q: Quota) -> str:
     """RFC 3339 in UTC, empty when unknown."""
-    if not q.resets_at or q.resets_at <= 0:
-        return ""
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(q.resets_at))
+    return format_time(q.resets_at or 0)
+
+
+def format_time(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t > 0 else ""
 
 
 def can_use_credits(q: Quota | None) -> bool:

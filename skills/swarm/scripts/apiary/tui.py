@@ -24,7 +24,7 @@ from . import view
 from .cli import BIN, Flags, need, parse_flags
 from .errors import ToolError
 
-STATE_GLYPH = {"working": "●", "waiting": "○", "stopped": "◇", "attached": "◆", "killed": "✕"}
+STATE_GLYPH = {"working": "●", "waiting": "○", "paused": "◌", "stopped": "◇", "attached": "◆", "killed": "✕"}
 
 
 def tail(sw) -> int:

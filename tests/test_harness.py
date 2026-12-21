@@ -103,6 +103,85 @@ class Quota(Base):
         self.assertEqual(q.remaining, 0.0)
         self.assertIn("codex", json.loads((self.root / "state" / "quota.json").read_text()))
 
+    def test_numbers_are_as_old_as_their_report(self):
+        # a long turn read last reports numbers from before another turn's rejection
+        quota.record("claude", quota.from_claude(claude_info(five=1.0, status="rejected"), t=NOW))
+        quota.record("claude", quota.from_claude(claude_info(five=0.99), t=NOW - 60))
+        self.assertEqual(quota.lookup(None, "claude:opus", now=NOW).remaining, 0.0)
+        day = self.root / "codex" / "sessions" / "2026" / "12" / "19"
+        day.mkdir(parents=True)
+        line = {"timestamp": "2026-12-18T17:17:24.500Z", "payload": {"type": "token_count", "rate_limits": CODEX_RL}}
+        (day / "rollout-x-abc.jsonl").write_text(json.dumps(line) + "\n")
+        quota.lookup(None, "codex:gpt-6-luna", now=NOW)
+        self.assertEqual(quota.load()["codex"]["t"], 1797614244.5)
+
+    def test_pause_ends(self):
+        def end(rec, error="", model="claude:opus"):
+            p = quota.pause(model, rec, error, now=NOW)
+            return p["until"] - NOW, bool(p.get("probe"))
+        both = quota.from_claude(claude_info(five=1.0, week=1.0, status="rejected"))
+        self.assertEqual(end(quota.from_claude(claude_info(five=1.0, status="rejected"))), (3600, False))
+        self.assertEqual(end(both), (86400, False))  # every used-up window has to reset
+        self.assertEqual(end(quota.from_codex(CODEX_RL), model="codex:gpt-6-luna"), (7200, False))
+        agy = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m18s."
+        self.assertEqual(end(None, agy, "agy:gemini-4-neon-high"), (9018, False))
+        self.assertEqual(end(None, "You've hit your usage limit."), (quota.PROBE_S, True))
+
+    def test_a_newer_report_lifts_a_pause(self):
+        rejected = quota.from_claude(claude_info(five=1.0, status="rejected"), t=NOW)
+        p = quota.pause("claude:opus", rejected, "", now=NOW)
+        quota.record("claude", rejected)
+        self.assertFalse(quota.lifted(p, NOW + 1))
+        quota.record("claude", quota.from_claude(claude_info(five=1.0, status="rejected", overage="allowed"),
+                                                 t=NOW + 2))
+        self.assertFalse(quota.lifted(p, NOW + 3))  # credits said to pay did not
+        quota.record("claude", quota.from_claude(claude_info(five=0.0), t=NOW + 4))
+        self.assertTrue(quota.lifted(p, NOW + 5))
+        self.assertFalse(quota.lifted(quota.pause("claude:opus", None, "", now=NOW), NOW + 5))
+
+    def test_reserve(self):
+        data = {"members": {"coordinator": {"harness": "claude"}}}
+        lines = quota.reserve_lines(data, "claude")
+        self.assertEqual(lines, [0.05, 0.02])
+        self.assertIsNone(quota.reserve_lines(data, "codex"))  # not the coordinator's plan
+        data["reserve"] = {"percent": 0.0, "weekly": 0.0, "harnesses": ["codex"]}
+        self.assertIsNone(quota.reserve_lines(data, "codex"))  # off
+        data["reserve"] = {"harnesses": ["agy"]}
+        self.assertEqual(quota.reserve_lines(data, "agy"), [0.1, 0.02])
+
+        def hit(harness, rec, model="opus"):
+            (self.root / "state" / "quota.json").unlink(missing_ok=True)
+            quota.record(harness, rec)
+            p = quota.reserve_pause(f"{harness}:{model}", lines, now=NOW)
+            return p and (p["until"] - NOW, p["weekly"])
+        self.assertIsNone(hit("claude", quota.from_claude(claude_info(five=0.94, week=0.97))))
+        self.assertEqual(hit("claude", quota.from_claude(claude_info(five=0.95))), (3600, False))
+        self.assertEqual(hit("claude", quota.from_claude(claude_info(five=0.99, week=0.98))), (86400, True))
+        self.assertIsNone(hit("claude", quota.from_claude(claude_info(five=0.99, overage="allowed"))))  # credits pay
+        broke = dict(CODEX_RL, credits=None)
+        self.assertEqual(hit("codex", quota.from_codex(broke), "gpt-6-luna"), (7200, True))
+        self.assertEqual([quota.is_weekly(x) for x in ("Gemini Models: Weekly Limit Remaining",
+                                                       "Gemini Models: Five Hour Limit Remaining",
+                                                       "seven_day_opus", "primary (300 min)")],
+                         [True, False, True, False])
+
+    def test_running_turns_report_quota(self):
+        log = self.root / "t.log"
+        log.write_text("\n".join(json.dumps(x, separators=(",", ":")) for x in (
+            {"type": "rate_limit_event", "rate_limit_info": claude_info(five=0.5), "written_at": "2026-12-21T09:00:00Z"},
+            {"type": "rate_limit_event", "rate_limit_info": claude_info(five=0.96),
+             "written_at": "2026-12-21T09:02:00Z"},
+            {"type": "user"})) + '\n{"type":"rate_limit_event","cut')
+        rec = adapters.ClaudeAdapter().live_quota(log, "")
+        self.assertEqual((rec["t"], round(rec["windows"][0]["remaining"], 2)), (1797843720.0, 0.04))
+        day = self.root / "codex" / "sessions" / "2026" / "12" / "19"
+        day.mkdir(parents=True)
+        (day / "rollout-2026-T7.jsonl").write_text(json.dumps(
+            {"timestamp": "2026-12-21T09:02:00Z", "payload": {"rate_limits": CODEX_RL}}) + "\n")
+        log.write_text(json.dumps({"type": "thread.started", "thread_id": "T7"}) + "\n")
+        adapters._rollout_cache.clear()
+        self.assertEqual(adapters.CodexAdapter().live_quota(log, "")["t"], 1797843720.0)
+
     def test_low_warning_text(self):
         quota.record("claude", quota.from_claude(claude_info(five=0.86)))
         with mock.patch.object(quota.time, "time", return_value=NOW):
@@ -173,8 +252,15 @@ class ClaudeSpec(Base):
         self.assertFalse(res["quota"])
         res = parse(fail)  # no structured signal: "rate limit" alone is not quota
         self.assertFalse(res["quota"])
-        res = parse({"type": "result", "is_error": True, "result": "You've hit your usage limit"})
+        for text in ("You've hit your usage limit", "You've hit your 5-hour limit · resets 6pm (Asia/Singapore)",
+                     "You've hit your monthly spend limit"):
+            self.assertTrue(parse({"type": "result", "is_error": True, "result": text})["quota"], text)
+        # the harness's own verdict, with overage claimed to pay
+        res = parse({"type": "rate_limit_event", "written_at": "2026-12-21T09:06:52.500Z",
+                     "rate_limit_info": claude_info(five=1.0, status="rejected", overage="allowed")},
+                    {"type": "assistant", "error": "rate_limit", "api_error": "usage_limit_reached"}, fail)
         self.assertTrue(res["quota"])
+        self.assertEqual(res["rate_limit_t"], 1797844012.5)
 
 
 class CodexSpec(Base):
@@ -252,6 +338,9 @@ class CodexSpec(Base):
         (day / "rollout-2026-T9.jsonl").write_text(
             json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": rl}}) + "\n")
         self.assertFalse(adapters.CodexAdapter().parse(log)["quota"])
+        # credits left, but the harness stopped on the limit all the same
+        log.write_text(log.read_text().replace("stream error", "You've hit your usage limit."))
+        self.assertTrue(adapters.CodexAdapter().parse(log)["quota"])
 
 
 class AgySpec(Base):

@@ -24,11 +24,12 @@ from pathlib import Path
 
 from . import quota
 
-# Fallback only, for a failed turn with no structured quota signal: the texts
-# Claude Code and Codex use for a used-up plan (not bare 429 / "rate limit",
-# which also cover transient overload).
+# The texts Claude Code and Codex end a turn with when the plan is used up:
+# "You've hit your 5-hour limit", "... usage limit", "... monthly spend limit"
+# (not bare 429 / "rate limit", which also cover transient overload).
 QUOTA_RE = re.compile(
-    r"usage limit|usage_limit_reached|insufficient_quota|credit balance|out of (?:credits|usage)|"
+    r"hit your (?:[\w'’-]+ ){0,3}limit|usage limit|usage_limit_reached|out of extra usage|spend cap|"
+    r"insufficient_quota|credit balance|out of (?:credits|usage)|"
     r"exceeded your current quota",
     re.I,
 )
@@ -113,6 +114,11 @@ class Adapter:
     def parse(self, log_path: Path) -> dict:
         raise NotImplementedError
 
+    def live_quota(self, log_path: Path, conv: str) -> dict | None:
+        """The newest quota numbers a running turn has reported (a harness
+        record of quota.py), None when it reports none while it runs."""
+        return None
+
     def interactive_argv(self, conv: str, cwd: str) -> list[str]:
         raise NotImplementedError
 
@@ -143,6 +149,16 @@ def _claude_browser_servers(cwd: str) -> dict:
         if BROWSER_MCP_RE.search(name) and isinstance(spec, dict):
             out[name] = spec
     return out
+
+
+def _tail_lines(path: Path, nbytes: int = 400_000) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - nbytes))
+            return f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
 
 
 class ClaudeAdapter(Adapter):
@@ -205,7 +221,8 @@ class ClaudeAdapter(Adapter):
         return a
 
     def parse(self, log_path: Path) -> dict:
-        out = {"session_id": "", "error": "", "quota": False, "result": "", "cost": 0.0, "rate_limit": None}
+        out = {"session_id": "", "error": "", "quota": False, "result": "", "cost": 0.0, "rate_limit": None,
+               "rate_limit_t": 0.0}
         try:
             lines = log_path.read_text(errors="replace").splitlines()
         except FileNotFoundError:
@@ -227,6 +244,7 @@ class ClaudeAdapter(Adapter):
             if t == "rate_limit_event":
                 info = j.get("rate_limit_info") or {}
                 out["rate_limit"] = info
+                out["rate_limit_t"] = quota.rfc3339(j.get("written_at"))
                 rejected = rejected or info.get("status") == "rejected"
             elif t == "result":
                 out["result"] = str(j.get("result") or "")
@@ -234,7 +252,7 @@ class ClaudeAdapter(Adapter):
                 if j.get("is_error") or j.get("subtype") not in (None, "success"):
                     out["error"] = out["result"] or str(j.get("subtype"))
             elif t == "assistant" and j.get("error"):
-                api_error = str(j.get("error"))
+                api_error = str(j.get("api_error") or j.get("error"))
                 out["error"] = out["error"] or api_error
         if not out["result"] and not out["error"] and raw_tail:
             out["error"] = "\n".join(raw_tail[-5:])[-600:]
@@ -244,9 +262,20 @@ class ClaudeAdapter(Adapter):
                 out["quota"] = True
             elif api_error in ("rate_limit", "billing_error") and quota.exhausted_record(rec):
                 out["quota"] = True
-            elif not out["rate_limit"] and QUOTA_RE.search(out["error"]):
-                out["quota"] = True
+            elif api_error == "usage_limit_reached" or QUOTA_RE.search(out["error"]):
+                out["quota"] = True  # the harness says so, whatever the numbers and the credits say
         return out
+
+    def live_quota(self, log_path, conv):
+        for ln in reversed(_tail_lines(log_path)):
+            if not ln.startswith('{"type":"rate_limit_event"'):
+                continue
+            try:
+                j = json.loads(ln)
+            except ValueError:
+                continue
+            return quota.from_claude(j.get("rate_limit_info") or {}, quota.rfc3339(j.get("written_at")))
+        return None
 
     def interactive_argv(self, conv, cwd):
         return [self.binary, "--resume", conv]
@@ -326,7 +355,7 @@ class CodexAdapter(Adapter):
 
     def parse(self, log_path: Path) -> dict:
         out = {"session_id": "", "error": "", "quota": False, "result": "", "cost": 0.0, "rate_limits": None,
-               "aborted": False}
+               "rate_limits_t": 0.0, "aborted": False}
         try:
             lines = log_path.read_text(errors="replace").splitlines()
         except FileNotFoundError:
@@ -355,13 +384,25 @@ class CodexAdapter(Adapter):
         if out["session_id"]:
             path = codex_rollout(out["session_id"])
             if path:
-                out["rate_limits"] = quota.rollout_rate_limits(path)
+                out["rate_limits"], out["rate_limits_t"] = quota.rollout_rate_limits(path)
         if out["error"]:
             rec = quota.from_codex(out["rate_limits"]) if out["rate_limits"] else None
-            if quota.exhausted_record(rec) or (not rec and QUOTA_RE.search(out["error"])) or \
-                    (rec and not rec.get("credits") and QUOTA_RE.search(out["error"])):
+            # the text counts with credits too: a spend cap stops a plan that still has some
+            if quota.exhausted_record(rec) or QUOTA_RE.search(out["error"]):
                 out["quota"] = True
         return out
+
+    def live_quota(self, log_path, conv):
+        if not conv:  # a first turn: the thread's id is at the top of its log
+            try:
+                with open(log_path, errors="replace") as f:
+                    m = re.search(r'"thread_id":\s*"([^"]+)"', f.read(8000))
+            except OSError:
+                return None
+            conv = m[1] if m else ""
+        path = codex_rollout(conv) if conv else ""
+        rl, t = quota.rollout_rate_limits(path) if path else (None, 0.0)
+        return quota.from_codex(rl, t) if rl else None
 
     def interactive_argv(self, conv, cwd):
         return [self.binary, "resume", conv, "-C", cwd]
@@ -407,7 +448,7 @@ AGY_EFFORTS = ("low", "medium", "high", "xhigh")
 # Texts agy prints when the plan's quota or the credits ran out (not
 # MODEL_CAPACITY_EXHAUSTED / 503 or a per-minute rate limit, which agy retries).
 AGY_QUOTA_RE = re.compile(
-    r"exhausted your quota|quota (?:is )?(?:exhausted|exceeded)|out of quota|credits balance is too low|"
+    r"exhausted your quota|quota (?:is )?(?:exhausted|exceeded|reached)|out of quota|credits balance is too low|"
     r"prepaid balance is insufficient|(?:weekly|5-hour|five hour) limit|usage limit",
     re.I,
 )
@@ -740,6 +781,10 @@ class FakeAdapter(Adapter):
             out["quota"] = bool(rec and rec.get("rejected") and not rec.get("credits")) or \
                 (not info and bool(QUOTA_RE.search(out["error"])))
         return out
+
+    def live_quota(self, log_path, conv):
+        info = next((ln[11:] for ln in reversed(_tail_lines(log_path)) if ln.startswith("RATE_LIMIT ")), "")
+        return quota.from_claude(json.loads(info), log_path.stat().st_mtime) if info else None
 
     def interactive_argv(self, conv, cwd):
         return ["true"]

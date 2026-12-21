@@ -253,12 +253,13 @@ class TurnRules(unittest.TestCase):
         self.assertEqual(wake.check_stop("w", m, self.msgs[:2], 2, {}, can_block=True),
                          "[board] new messages arrived; read_board before waiting again")
 
-    def test_sit_out_for_quota(self):
-        m = member(quota_pause={"head": 5, "model": "claude:opus"})
-        self.assertTrue(wake.sit_out_for_quota(m, "claude:opus", 5))
-        self.assertIn("quota_pause", m)
-        self.assertFalse(wake.sit_out_for_quota(m, "claude:opus", 6))  # the board moved past the pause
-        self.assertNotIn("quota_pause", m)
-        m = member(quota_pause={"head": 5, "model": "claude:opus"})
-        self.assertFalse(wake.sit_out_for_quota(m, "claude:sonnet", 5))  # its model changed
-        self.assertFalse(wake.sit_out_for_quota(member(), "claude:opus", 5))
+    def test_quota_hold(self):
+        def paused(until):
+            return member(quota_pause={"model": "claude:opus", "t": 0, "until": until})
+        self.assertTrue(wake.quota_hold(paused(1000), "claude:opus", 900))
+        self.assertTrue(wake.quota_hold(paused(1000), "claude:opus", 1000))  # a little past the reset
+        self.assertFalse(wake.quota_hold(paused(1000), "claude:opus", 1001 + wake.quota.RESET_GRACE_S))
+        self.assertFalse(wake.quota_hold(paused(1000), "claude:sonnet", 900))  # its model changed
+        self.assertFalse(wake.quota_hold(member(), "claude:opus", 900))
+        # a pause written before pauses had an end does not hold
+        self.assertFalse(wake.quota_hold(member(quota_pause={"head": 5, "model": "claude:opus"}), "claude:opus", 900))

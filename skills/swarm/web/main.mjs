@@ -121,7 +121,7 @@ const STUCK_MS = 10 * 60 * 1000;
 // A tool step that failed is normally followed by another step; only a failed
 // step that stayed last this long counts as the member having stopped on it.
 const STEP_ERROR_SETTLE_MS = 60 * 1000;
-const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
+const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|hit your [^.]{0,30}limit|usage limit|\b429\b|exhausted your capacity|rate.?limit/i;
 
 // Hosts whose https links (subdomains included) the narrator's `url` actions
 // may open. A build may add its own in url_hosts.json next to this file.
@@ -872,6 +872,14 @@ function pickNarrator(roster) {
   return (live || dead)?.name || null;
 }
 
+// apiary: the supervisor's pause of a worker out of quota (until: unix seconds),
+// which outlasts the failed step in its transcript, or null.
+function quotaPause(m) {
+  const until = Number(m?.quota_pause?.until) || 0;
+  if (!until || m.killed) return null;
+  return { kind: 'quota', text: `Paused for quota; resumes by itself at ${new Date(until * 1000).toISOString()}` };
+}
+
 // How a member's newest step failed, or null. A model error (ERROR_MESSAGE)
 // counts at once; a failed tool step only once it has stayed the newest step
 // for STEP_ERROR_SETTLE_MS (the agent normally carries on after one).
@@ -1143,7 +1151,7 @@ function buildSnapshot(appData, id, dir, { roster, msgs, sourceKey, boardKey = s
   const allowedFiles = allowedFilesOf(appData, vf.view.json);
   const now = Date.now();
   // Failures and "stuck" depend on the clock as well as on file stats.
-  const failures = new Map(names.map((n) => [n, stepFailure(transcripts.get(n).summary, now)]));
+  const failures = new Map(names.map((n) => [n, quotaPause(roster.members[n]) || stepFailure(transcripts.get(n).summary, now)]));
   const stuckKeys = names.map((n) => {
     const f = failures.get(n);
     const mt = transcripts.get(n).summary?.mtime || 0;

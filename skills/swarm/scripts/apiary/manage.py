@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import adapters, grants
 from . import board as B
-from . import models, texts, view, wake, workspace
+from . import models, quota, texts, view, wake, workspace
 from .cli import (NO_SWARM, NOT_MEMBER, SCRIPTS, Flags, UsageError, actor_row, channel_arg,
                   ensure_supervisor, me, need, open_board, out_json, resolve)
 from .errors import (ERR_INVALID, ERR_KILLED, ERR_NOT_MEMBER, ToolError, goq, too_large, wrap,
@@ -232,6 +232,10 @@ def cmd_status(flags: Flags) -> str:
         if m.get("last_error") and not B.is_killed(m):
             # apiary: agy shows a failed turn in the worker's conversation; here it is the only place
             row["error"] = str(m["last_error"])[:300]
+        if row["state"] == "paused":
+            row["resumes"] = view.paused_until(m)
+            if m["quota_pause"].get("lines"):
+                row["paused_for"] = "the quota reserve (swarm reserve)"
         if reg:
             row["channels"] = B.effective_channels(name, m)
             row["unread"] = B.unread_count(name, m, msgs, reg)
@@ -613,7 +617,10 @@ def cmd_model(flags: Flags) -> str:
     manager_of(data, actor, targets, "switch the model of")
     model = models.resolve(spec, data, actor)
     model, effort = apply_effort(model, flags.str("effort"))
-    models.check_quota(sw, model)
+    # apiary: naming the model a worker is paused on means "try it now" (the
+    # user bought credits or changed plan before the reset)
+    if not all((data["members"][t].get("quota_pause") or {}).get("model") == model for t in targets):
+        models.check_quota(sw, model)
     bulk = name not in data["members"]
     switched, skipped = [], {}
     with sw.edit() as d:
@@ -621,6 +628,10 @@ def cmd_model(flags: Flags) -> str:
             m = d["members"][t]
             try:
                 _same_harness(t, m, model)
+                p = m.get("quota_pause") or {}
+                if p.get("lines") and p.get("model") == model:
+                    raise ToolError(f"worker {goq(t)} is paused to keep the last of the plan's quota; "
+                                    "swarm reserve --percent 0 --weekly 0 lets workers use it")
                 if m.get("pid") and view.pid_alive(int(m["pid"])):
                     raise ToolError(f"worker {goq(t)} is mid-turn; switch its model once status shows it "
                                     "waiting")
@@ -632,6 +643,7 @@ def cmd_model(flags: Flags) -> str:
             m["desired_model"] = m["applied_model"] = m["model"] = model
             if effort:
                 m["effort"] = effort
+            m.pop("quota_pause", None)
             m["notice"] = texts.model_switch_notice(actor, model)
             m["revive"] = True
             switched.append(t)
@@ -807,6 +819,52 @@ def cmd_board(flags: Flags) -> str:
     return out_json(out)
 
 
+# ================================================================ reserve
+def _percent(flags: Flags, key: str) -> float:
+    raw = flags.str(key).strip().rstrip("%")
+    try:
+        v = float(raw)
+    except ValueError:
+        v = -1.0
+    if not 0 <= v <= 50:
+        raise ToolError(f"--{key} wants a percentage from 0 (off) to 50, got {goq(flags.str(key))}")
+    return v
+
+
+def cmd_reserve(flags: Flags) -> str:
+    """apiary: swarm reserve [--percent N] [--weekly N] [--harness h,...]: how
+    much of a plan's 5-hour and weekly quota workers leave to the coordinator."""
+    sw = resolve(flags)
+    if sw is None:
+        raise ToolError("no swarm yet; add a worker to start one")
+    change = [k for k in ("percent", "weekly", "harness") if flags.has(k)]
+    if change:
+        if me() != COORD:
+            raise ToolError(f"only @{COORD} changes the quota reserve")
+        new: dict = {k: _percent(flags, k) for k in change if k != "harness"}
+        if "harness" in change:
+            new["harnesses"] = flags.list("harness")
+            bad = [h for h in new["harnesses"] if h not in adapters.ADAPTERS]
+            if bad:
+                raise ToolError(f"unknown harness {goq(bad[0])}; one of {', '.join(adapters.ADAPTERS)}")
+        with sw.edit() as d:
+            d["reserve"] = {**(d.get("reserve") or {}), **new}
+            d.pop("weekly_told", None)
+            d["members"][COORD].pop("notices", None)
+            for m in d["members"].values():  # judged again by the new lines
+                if (m.get("quota_pause") or {}).get("lines"):
+                    m["quota_pause"]["until"] = 0
+                if m.get("quota_stop") and not m["quota_stop"].get("done"):
+                    m.pop("quota_stop")
+        ensure_supervisor(sw)
+    data = sw.load()
+    kept = {}
+    for h in quota.reserve_harnesses(data):
+        five, week = quota.reserve_settings(data, h)
+        kept[h] = {"percent": five, "weekly": week}
+    return out_json({**({"status": "set"} if change else {}), "reserve": kept})
+
+
 # ================================================================ channel
 CHANNEL_LIST_NOTE = ("Everyone is always in main. members counts the members subscribed by name; the "
                      "coordinator, narrator and monitor see every channel.")
@@ -958,7 +1016,7 @@ def cmd_doctor(flags: Flags) -> str:
 
 HANDLERS = {"status": cmd_status, "models": cmd_models, "add": cmd_add, "model": cmd_model,
             "kill": cmd_kill, "title": cmd_title, "channel": cmd_channel}
-EXTRAS = {"permissions": cmd_permissions, "board": cmd_board, "end": cmd_end, "schedule": cmd_schedule, "plan": cmd_plan, "attach": cmd_attach,
+EXTRAS = {"permissions": cmd_permissions, "board": cmd_board, "reserve": cmd_reserve, "end": cmd_end, "schedule": cmd_schedule, "plan": cmd_plan, "attach": cmd_attach,
           "list": cmd_list, "doctor": cmd_doctor}
 
 

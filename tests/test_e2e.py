@@ -13,6 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "skills/swarm/scripts/swarm"
 FAKE = ROOT / "tests/fake_harness.py"
+sys.path.insert(0, str(BIN.parent))
+
+from apiary.store import Swarm  # noqa: E402
+
 START = "You have just started"
 
 
@@ -288,7 +292,7 @@ class E2E(unittest.TestCase):
         self.sw("swarm", "add", "--name", "q", "--model", "fake:a", "--brief", "go")
         self.assertTrue(self.wait_for(lambda: self.roster()["members"]["q"].get("quota_pause")))
         q = self.roster()["members"]["q"]
-        self.assertEqual(q["quota_pause"], {"head": 1, "model": "fake:a"})
+        self.assertEqual((q["quota_pause"]["model"], q["quota_pause"]["until"]), ("fake:a", rejected["resetsAt"]))
         self.assertEqual((q["wake_mode"], q["wait_since"]), ("mentions", 1))
         # agy only logs the pause: nothing on the board
         self.assertEqual([m["seq"] for m in self.js("read_board", "--since", "0")["messages"]], [1])
@@ -300,12 +304,11 @@ class E2E(unittest.TestCase):
         self.sw("post_message", "--text", "status: nothing for q")
         time.sleep(2)
         self.assertEqual(len(self.turns("q")), 1)
-        # a post naming it reruns it (the board moved past the pause): it fails again, no storm
+        # nor does one naming it: it would fail again; the ring waits
         self.sw("post_message", "--text", "@q try again")
-        self.assertTrue(self.wait_for(lambda: len(self.turns("q")) >= 2))
-        self.assertIn("[swarm] new board message #3", self.turn("q", 1)["prompt"])
         time.sleep(2)
-        self.assertEqual(len(self.turns("q")), 2)
+        self.assertEqual(len(self.turns("q")), 1)
+        self.assertEqual(self.roster()["members"]["q"]["rings"], [3])
         # the plan's quota comes back (here: forget the recorded numbers), then switch
         (self.tmp / "state" / "quota.json").write_text("{}")
         out = self.js("swarm", "model", "--name", "q", "--model", "fake:b")
@@ -317,6 +320,44 @@ class E2E(unittest.TestCase):
                                                   "assignment is unfinished, carry on with it where you left off; "
                                                   "otherwise call swarm_wait."), last["prompt"])
         self.assertNotIn("quota_pause", self.roster()["members"]["q"])
+
+    def test_quota_reset_resumes_the_worker_and_holds_the_coordinators_wake(self):
+        self.env["APIARY_QUOTA_GRACE"] = "0"
+        reset = int(time.time()) + 8
+        rejected = {"status": "rejected", "resetsAt": reset, "rateLimitType": "five_hour",
+                    "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": reset, "status": "rejected"}}}
+        self.set_rules([
+            {"member": "q", "when": START, "rate_limit": rejected, "error": "You've hit your 5-hour limit"},
+            {"member": "q", "when": "ran out of quota", "post": "@coordinator [done] after the reset"},
+        ])
+        self.sw("swarm", "add", "--name", "q", "--model", "fake:a", "--brief", "go")
+        self.assertTrue(self.wait_for(lambda: self.roster()["members"]["q"].get("quota_pause")))
+        # a coordinator on the same plan: its wait outlives its own timeout until the reset
+        with Swarm(self.swarm_dir()).edit() as d:
+            d["members"]["coordinator"].update({"harness": "fake", "model": "fake:a"})
+        out = self.sw("swarm_wait", "--since", "1", "--timeout", "1")
+        self.assertGreaterEqual(time.time(), reset)
+        self.assertIn("[timeout]", out)
+        self.wait_until_posted("after the reset")
+        self.assertEqual(len(self.turns("q")), 2)
+
+    def test_a_running_turn_stops_at_the_reserve(self):
+        self.env.update({"APIARY_QUOTA_GRACE": "0", "APIARY_QUOTA_WATCH": "0.2"})
+        reset = int(time.time()) + 9
+        near = {"status": "allowed_warning", "unifiedWindows": {"five_hour": {"utilization": 0.96, "resetsAt": reset}}}
+        self.set_rules([
+            {"member": "w", "when": START, "rate_limit": near, "sh": "sleep 2.5", "post": "status: step one"},
+            {"member": "w", "when": "came close to it", "post": "@coordinator [done] step two"},
+        ])
+        self.sw("swarm", "add", "--name", "w", "--model", "fake:a", "--brief", "go")
+        self.js("swarm", "reserve", "--harness", "fake")
+        self.assertTrue(self.wait_for(lambda: self.roster()["members"]["w"].get("quota_pause")))
+        self.assertEqual(self.turn("w", 0)["ended"], "hook: paused to keep the rest of the plan's quota for the "
+                                                     "coordinator")
+        self.assertEqual(self.roster()["members"]["w"]["last_error"], "")
+        self.wait_until_posted("step two")
+        self.assertGreaterEqual(time.time(), reset)
+        self.assertEqual(len(self.turns("w")), 2)
 
     def test_pointer_wakes_and_head_hook(self):
         self.set_rules([{"member": "w", "when": START, "wait": True},

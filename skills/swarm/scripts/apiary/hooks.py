@@ -121,6 +121,10 @@ def worker_step(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
             m["wait_ended"] = WAIT_CONSUMED
             sw.save(data)
             return _end_turn(harness, m, texts.WAIT_ENDED)
+        if m.get("quota_stop"):  # the supervisor's: the plan is down to its reserve
+            m["quota_stop"]["done"] = True
+            sw.save(data)
+            return _end_turn(harness, m, texts.RESERVE_ENDED)
         msgs = sw.messages()
         head = sw.head()
         hit = wake.nudge(name, m, msgs, head, B.registry(msgs))
@@ -143,7 +147,8 @@ def worker_stop(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
     with sw.locked():
         data = sw.load()
         m = data["members"].get(name)
-        if m is None or not B.is_live(m) or m.get("self_switch") or m.get("attached"):
+        if m is None or not B.is_live(m) or m.get("self_switch") or m.get("attached") or \
+                (m.get("quota_stop") or {}).get("done"):
             return None  # calledSelfModelSwitch: no park, the supervisor resumes it on the new model
         msgs = sw.messages()
         head = sw.head()

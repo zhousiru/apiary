@@ -6,7 +6,7 @@ import fcntl
 import os
 import time
 
-from . import adapters
+from . import adapters, quota
 from . import board as B
 from .store import Swarm
 
@@ -46,7 +46,8 @@ def supervisor_alive(sw: Swarm) -> bool:
 def member_state(name: str, m: dict, sup_alive: bool) -> str:
     """agy's states: killed / waiting (asleep on the board) / working (in a
     turn) / stopped (not loaded: here, the supervisor is down); plus apiary's
-    attached (the user is in the member's conversation)."""
+    attached (the user is in the member's conversation) and paused (out of
+    quota; the supervisor resumes it)."""
     if B.is_killed(m):
         return "killed"
     if name == "coordinator":
@@ -63,9 +64,19 @@ def member_state(name: str, m: dict, sup_alive: bool) -> str:
         return "working"
     if not sup_alive:
         return "stopped"
+    if paused_until(m):
+        return "paused"
     if not m.get("turns"):
         return "working"  # added, its first turn about to start
     return "waiting"
+
+
+def paused_until(m: dict) -> str:
+    """When a member out of quota is resumed (RFC 3339), "" when it is not."""
+    p = m.get("quota_pause")
+    if not isinstance(p, dict) or p.get("model") != m.get("model") or B.is_killed(m):
+        return ""
+    return quota.format_time(float(p.get("until") or 0))
 
 
 def model_label(m: dict) -> str:
@@ -96,7 +107,7 @@ def snapshot(sw: Swarm, since: int = 0) -> dict:
             "cost": round(float(m.get("cost") or 0), 4),
             "tokens": int(m.get("tokens") or 0),
             "last_error": m.get("last_error", ""),
-            "quota_paused": bool(m.get("quota_pause")),
+            "quota_paused": bool(paused_until(m)),
             "conversation_id": m.get("conversation_id", ""),
             "killed": B.is_killed(m),
             "created": m.get("created", 0),

@@ -26,8 +26,8 @@ work out why, and call on whoever can move it.
     swarm for a stall" every 3 minutes, even while you are parked.
 3.  `swarm_wait{since: LAST, mentions_only: true}`.
 
-Every time you wake, the cause is either a cron tick or a post. Ticks you never
-answered were skipped while your model was out of quota; treat them as one.
+Every time you wake, the cause is a cron tick, a post, or the reset of your own
+quota ("[quota] ..."): ticks were skipped while it was out; treat them as one.
 
 ## Each tick
 
@@ -35,7 +35,7 @@ answered were skipped while your model was out of quota; treat them as one.
 2.  `read_board{status: true}`. It returns a table of live members (killed
     members are omitted and counted in the header, so any previously seen
     member absent from the table was killed) with: `state` (`waiting`,
-    `working`, `stopped`), `parked on` (`mentions` or `anything` after which
+    `working`, `paused until <time>`, `stopped`), `parked on` (`mentions` or `anything` after which
     `#seq`), `read` (last read `#seq`), and `last post` (`#seq` and time, or
     `—` if the member has not posted since `tail_from_seq`).
 3.  Decide, using the rules below. Post at most one message.
@@ -45,7 +45,9 @@ answered were skipped while your model was out of quota; treat them as one.
 
 The swarm is stalled when every live member except you, the coordinator
 included, is `waiting` or `stopped`, and the job is not finished. If anyone is
-`working`, it is not a stall: a long build is normal.
+`working`, it is not a stall: a long build is normal. A `paused` member waits
+for quota and resumes by itself at that time: whoever waits on it is not stalled
+either, and a post to it is held until then.
 
 When it is stalled, find the cause and post once to the member who can act:
 
@@ -60,8 +62,8 @@ When it is stalled, find the cause and post once to the member who can act:
     turn that failed, or a member that read the post and parked without
     replying, moves `parked on` past the mention. → re-ping that member
     directly, which rings it: `@verifier [stall] #38 is for you.` If you
-    already did that on an earlier tick, tell the coordinator instead: the
-    member may be out of quota, and the fix is to switch its model.
+    already did that on an earlier tick, tell the coordinator instead: its
+    turns may be failing (`swarm status` shows the `error`).
 -   **A chain.** Members wait on each other. Find the root and tell the
     coordinator who waits on whom, since when, by `#seq`.
 -   **Anything else.** Everyone is waiting and nothing above matches (e.g. the
@@ -89,7 +91,7 @@ Stop the timer when there is nothing left to watch:
 
 -   The coordinator posted `[done] …`.
 -   No live member is left but you and the narrator.
--   Nobody is `working`, and the board head has not moved and nothing changed
+-   Nobody is `working` or `paused`, and the board head has not moved and nothing changed
     for 5 ticks in a row (about 15 minutes), and you are not mid-way through
     alerting about a stall. While anyone is working, keep ticking: a long
     build can still end in a failed turn that never posts.

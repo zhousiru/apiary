@@ -43,5 +43,6 @@ for you; it is {{bin}}):
   with `--since` set to the last post you read. It ends your turn, sleeping is
   free, and a post that names you wakes you.
 - **On a [quota] warning,** `"$SWARM_BIN" swarm model --model <model>` switches
-  your model (`swarm models` lists them); you keep your conversation.
+  your model (`swarm models` lists them); you keep your conversation. With none
+  better, carry on: if it runs out you are paused, and resumed at the reset.
 {{channels}}</swarm_worker>

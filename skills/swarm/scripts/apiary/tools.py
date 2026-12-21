@@ -9,7 +9,7 @@ import time
 import uuid
 
 from . import board as B
-from . import quota, texts, view, wake
+from . import adapters, models, quota, texts, view, wake
 from .cli import Flags, actor_row, channel_arg, ensure_supervisor, me, need, out_json
 from .errors import ERR_NO_CHANNEL, ToolError, goq, too_large, wrap_err
 
@@ -294,8 +294,10 @@ def status_text(sw, data: dict, msgs: list[dict], head: int, reg: dict) -> str:
     out += "| %s |\n|%s\n" % (" | ".join(cols), "---|" * len(cols))
     for name, m, st in rows:
         parked = "—"
-        if st in ("waiting", "stopped") and m.get("wake_mode") in wake.PARKED:
+        if st in ("waiting", "paused", "stopped") and m.get("wake_mode") in wake.PARKED:
             parked = f"{m['wake_mode']} after #{int(m.get('wait_since') or 0)}"
+        if st == "paused":
+            st = f"paused until {view.paused_until(m)}"
         lp = last.get(name)
         last_post = f"#{lp['seq']} {lp.get('time', '')}" if lp else "—"
         row = "| %s | %s | %s | #%d | %s |" % (name, st, parked, int(m.get("last_read_seq") or 0), last_post)
@@ -339,6 +341,31 @@ def coordinator_quota_line(sw, c: dict) -> str:
         return ""
     c["quota_checked_model"] = model
     return quota.low_warning(sw, model)
+
+
+def coordinator_out_until(c: dict) -> float:
+    """When the coordinator's session can run again (0 = now): waking it while
+    its own model is out of quota fails the turn and loses the wake. The model
+    is the one its session is on now; the user may have switched it."""
+    harness = c.get("harness") or ""
+    bare = adapters.detect_model(harness, c.get("conversation_id") or "")
+    return quota.out_until(models.join(harness, bare) if bare else c.get("model") or "")
+
+
+def paused_line(data: dict) -> str:
+    """The workers out of quota, for a coordinator whose wait ran out."""
+    paused = {n: view.paused_until(m) for n, m in data["members"].items() if view.paused_until(m)}
+    return "\n" + texts.quota_paused(paused) if paused else ""
+
+
+def only_paused(data: dict) -> str:
+    """The last reset when every live worker is asleep and some are out of
+    quota: nothing changes before a reset, so nothing is worth a turn."""
+    live = {n: view.member_state(n, m, True) for n, m in data["members"].items()
+            if n != "coordinator" and not B.is_killed(m)}
+    if "paused" not in live.values() or set(live.values()) - {"paused", "waiting"}:
+        return ""
+    return max(view.paused_until(data["members"][n]) for n, st in live.items() if st == "paused")
 
 
 def cmd_wait(flags: Flags) -> str:
@@ -397,6 +424,7 @@ def cmd_wait(flags: Flags) -> str:
 
 def _block(sw, actor: str, eff: int, timeout: int, deadline: float, stop: dict, mine: int) -> str:
     superseded = False
+    out_until = checked = 0.0
     while not stop["flag"]:
         data = sw.load()
         if data.get("ended"):
@@ -409,24 +437,36 @@ def _block(sw, actor: str, eff: int, timeout: int, deadline: float, stop: dict, 
                 return WAIT_SUPERSEDED  # the owner returned (or died): end with it
             time.sleep(0.5)
             continue
-        if time.time() >= deadline:
-            break
-        if mm.get("wake_mode") not in wake.PARKED or mm.get("rings"):
+        rung = mm.get("wake_mode") not in wake.PARKED or mm.get("rings") or mm.get("notices")
+        if rung or time.time() >= deadline:
+            if actor == "coordinator" and time.time() - checked >= 10:
+                out_until, checked = coordinator_out_until(mm), time.time()
+            if out_until > time.time():
+                time.sleep(0.5)
+                continue
+        if rung:
             time.sleep(1.0)  # let a burst of posts land together
             with sw.edit() as d:
                 c = d["members"][actor]
                 rings, nudges = wake.take_rings(c)
                 msgs = sw.messages()
                 head = sw.head()
-                lines = [texts.ring(s) for s in sorted(set(rings + nudges))]
+                lines = [texts.ring(s) for s in sorted(set(rings + nudges))] + c.pop("notices", [])
                 q = coordinator_quota_line(sw, c)
                 if q:
                     lines.append(q)
                 if wake.nudge(actor, c, msgs, head, B.registry(msgs)) or not lines:
                     lines.append(texts.head_line(head, int(c.get("last_read_seq") or 0)))
             return "\n".join(lines)
+        if time.time() >= deadline:
+            paused = only_paused(data) if actor == "coordinator" else ""
+            if not paused or mm.get("paused_told") != paused:
+                if paused:  # said once; after that the wait holds until a worker resumes
+                    with sw.edit() as d:
+                        d["members"][actor]["paused_told"] = paused
+                break
         time.sleep(0.5)
-    return WAIT_TIMEOUT.format(since=eff, secs=timeout)
+    return WAIT_TIMEOUT.format(since=eff, secs=timeout) + (paused_line(sw.load()) if actor == "coordinator" else "")
 
 
 TOOLS = {"post_message": cmd_post, "read_board": cmd_read, "swarm_wait": cmd_wait}
