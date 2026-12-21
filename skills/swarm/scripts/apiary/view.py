@@ -61,7 +61,7 @@ def member_state(name: str, m: dict, sup_alive: bool) -> str:
     if m.get("attached"):
         return "attached"
     if m.get("pid") and pid_alive(int(m["pid"])):
-        return "working"
+        return "paused" if paused_until(m) else "working"  # paused: being compacted
     if not sup_alive:
         return "stopped"
     if paused_until(m):

@@ -2,6 +2,7 @@
 and `codex queue` wake (agy's pointer text), adopting turns after a restart,
 an agy worker's turn (NDJSON stdin, its custom agent, tokens, a denial)."""
 
+import os
 import sys
 import time
 import unittest
@@ -10,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/swarm/scripts"))
 
-from apiary import adapters, manage, supervisor, tools  # noqa: E402
+from apiary import adapters, hooks, manage, supervisor, tools, view  # noqa: E402
 from tests.test_tools import Base  # noqa: E402
 
 
@@ -156,7 +157,7 @@ class QuotaPause(Base):
         self.assertNotIn("quota_pause", w)
         self.assertEqual((w["turns"], w["rings"]), (2, []))
         prompt = (self.sw().logs / "w.2.in").read_text()
-        self.assertTrue(prompt.startswith(f"[quota] You were paused because the model {w['model']} ran out"))
+        self.assertTrue(prompt.startswith(f"[quota] The pause is over: {w['model']} has quota again"))
         self.assertIn("\n[swarm] new board message #2", prompt)
 
     def test_claude(self):
@@ -268,6 +269,112 @@ class Reserve(Base):
         t0 = time.time()
         tools._block(sw, "coordinator", 1, 0, t0, stop, 1)
         self.assertGreater(time.time() - t0, 1)  # held until it was stopped
+
+
+class Compaction(Base):
+    """A long conversation is compacted before a pause that outlives its prompt cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("w")
+        os.environ["SWARM_ID"] = self.sw().id
+        self.runs = []
+
+        def argv(_, **kw):
+            self.runs.append(kw["kind"])
+            return ["echo", self.output]
+        self.output = "COMPACTED"
+        for p in (mock.patch.object(supervisor, "log"), mock.patch.object(adapters.FakeAdapter, "argv", argv)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.sup = supervisor.Supervisor(self.sw())
+
+    def stopped(self, resumes_in=7200, context=300_000, **row):
+        """The turn of w ends at the reserve."""
+        log = self.sw().logs / "w.1.log"
+        log.write_text(f"SESSION s-w\nCONTEXT {context}\n")
+        stop = {"model": "fake:a", "t": 0, "until": time.time() + resumes_in, "windows": True, "lines": [0.05, 0.02],
+                "done": True}
+        with self.sw().edit() as d:
+            d["members"]["coordinator"].update({"harness": "fake", "model": "fake:a"})
+            d["members"]["w"].update({"model": "fake:a", "desired_model": "fake:a", "turns": 1, "pid": 1,
+                                      "turn_log": str(log), "turn_kind": "start", "quota_stop": stop, **row})
+        self.sup.turn_ended("w", {"kind": "start", "log": log}, 0)
+        self.sup.schedule(self.sw().load())
+
+    def finish(self):
+        self.sup.procs["w"]["popen"].wait()
+        self.sup.reap()
+
+    def test_compacts_once_then_sleeps_and_says_so_at_the_resume(self):
+        self.stopped()
+        w = self.roster()["w"]
+        self.assertEqual((self.runs, w["turn_kind"], w["turns"]), (["compact"], "compact", 1))
+        self.assertEqual((self.sw().logs / "w.1.compact.in").read_text(), "/compact")
+        self.assertEqual(view.member_state("w", w, True), "paused")
+        # it does nothing else, no hook gives it work, and the reserve does not stop it
+        self.assertIs(hooks.worker_step(self.sw(), "w", "fake", {})["continue"], False)
+        self.assertIsNone(hooks.worker_step(self.sw(), "w", "agy", {}))  # agy's runs before the compaction too
+        self.assertEqual(hooks.worker_step(self.sw(), "w", "agy", {}), {"terminationBehavior": "terminate"})
+        self.assertIsNone(hooks.worker_stop(self.sw(), "w", "fake", {}))
+        self.j("post_message", "--text", "@w one more thing")  # waits for the reset
+        self.sup.watch_quota(self.sw().load())
+        self.finish()
+        self.sup.schedule(self.sw().load())
+        w = self.roster()["w"]
+        self.assertEqual((self.runs, w["pid"], w["compacted"], w["last_error"]), (["compact"], 0, True, ""))
+        self.assertNotIn("quota_stop", w)
+        with self.sw().edit() as d:
+            d["members"]["w"]["quota_pause"]["until"] = 0
+        self.sup.schedule(self.sw().load())
+        self.finish()
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertEqual((self.runs, self.roster()["w"]["compacted"]), (["compact", "resume"], False))
+        self.assertIn("[quota] The pause is over", prompt)
+        self.assertIn("[swarm] new board message #2", prompt)
+        self.assertIn("Read your brief again (#1)", prompt)
+
+    def test_a_failure_leaves_a_plain_pause(self):
+        self.output = "ERROR nope"
+        self.stopped()
+        self.finish()
+        self.sup.schedule(self.sw().load())
+        w = self.roster()["w"]
+        self.assertEqual((self.runs, self.sup.procs, w["compacted"], w["last_error"]), (["compact"], {}, False, ""))
+        self.assertGreater(w["quota_pause"]["until"], time.time())
+
+    def test_a_restart_settles_it(self):
+        self.stopped()
+        self.sup.procs.pop("w")["popen"].wait()
+        supervisor.Supervisor(self.sw()).adopt()
+        w = self.roster()["w"]
+        self.assertEqual((w["compacted"], w["last_error"], w["pid"]), (True, "", 0))
+
+    def test_one_that_hangs_is_stopped(self):
+        self.stopped()
+        p = self.sup.procs["w"]
+        with mock.patch.object(supervisor.os, "killpg") as kill:
+            self.sup.limit_compaction("w", p)
+            kill.assert_not_called()
+            p["started"] -= supervisor.COMPACT_TIMEOUT_S + 1
+            self.sup.limit_compaction("w", p)
+            kill.assert_called_once()
+        self.finish()
+
+    def test_not_worth_it(self):
+        for name, kw in {"the cache outlives the pause": {"resumes_in": 1200}, "short": {"context": 100_000},
+                         "size unknown": {"context": 0}, "another model": {"revive": True}}.items():
+            with self.subTest(name):
+                self.stopped(**kw)
+                self.assertEqual(self.runs, [])
+
+    def test_a_cold_cache_is_left_alone(self):
+        m = {"harness": "fake", "started": True, "turn_kind": "resume", "turn_log": "x", "turn_ended": time.time()}
+        pause = {"until": time.time() + 9000}
+        with mock.patch.object(adapters.FakeAdapter, "context_tokens", return_value=10**6):
+            self.assertTrue(self.sup.compacts(m, pause))
+            self.assertFalse(self.sup.compacts({**m, "turn_ended": time.time() - 1801}, pause))
+            self.assertFalse(self.sup.compacts({**m, "turn_kind": "compact"}, pause))
 
 
 class AgyTurn(Base):

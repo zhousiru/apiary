@@ -120,7 +120,8 @@ must act, and cite `#seq` instead of repeating.
   left: a plan's 5-hour and weekly limits cover all its models. Naming the same
   model again retries at once, for when the user has bought more.
 - **Reserve:** workers on your own plan pause when 5% of its 5-hour quota or 2% of
-  its weekly quota is left, so that you can still answer and integrate.
+  its weekly quota is left, so that you can still answer and integrate. A long
+  conversation is compacted first when the pause would outlive its prompt cache.
   `swarm reserve --percent <n> --weekly <n>` changes it (0 is off), and `--harness`
   names other plans to protect, such as one the user also works on. A `[quota]`
   line about the weekly limit is the user's to decide.

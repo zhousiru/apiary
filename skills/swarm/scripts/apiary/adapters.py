@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -91,6 +92,11 @@ def hook_command(hook: str, event: str, harness: str) -> str:
 class Adapter:
     name = ""
     binary = ""
+    # How long an idle conversation can count on its prompt cache: OpenAI's
+    # documented minimum, also taken for Gemini, which promises none.
+    cache_s = 1800.0
+    # What the log of a compaction holds once it worked ("" = cannot compact).
+    compacted_mark = ""
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
@@ -113,6 +119,15 @@ class Adapter:
 
     def parse(self, log_path: Path) -> dict:
         raise NotImplementedError
+
+    def compact_argv(self, **kw) -> list[str]:
+        """The run that compacts a conversation, from the arguments of argv. It is
+        the member's normal turn otherwise: another prompt would miss the cache."""
+        return self.argv(**kw)
+
+    def context_tokens(self, log_path: Path, conv: str) -> int:
+        """The size of the conversation after the turn in this log (0 = unknown)."""
+        return 0
 
     def live_quota(self, log_path: Path, conv: str) -> dict | None:
         """The newest quota numbers a running turn has reported (a harness
@@ -161,9 +176,23 @@ def _tail_lines(path: Path, nbytes: int = 400_000) -> list[str]:
         return []
 
 
+def _json_from_end(path: str | Path, mark: str, nbytes: int = 4_000_000):
+    """The JSON lines at the end of a log that hold `mark`, the last one first."""
+    for ln in reversed(_tail_lines(Path(path), nbytes)):
+        if mark in ln:
+            try:
+                j = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(j, dict):
+                yield j
+
+
 class ClaudeAdapter(Adapter):
     name = "claude"
     binary = "claude"
+    cache_s = 3600.0
+    compacted_mark = '"subtype":"compact_boundary"'
 
     def new_conversation_id(self) -> str:
         return str(uuid.uuid4())
@@ -266,6 +295,14 @@ class ClaudeAdapter(Adapter):
                 out["quota"] = True  # the harness says so, whatever the numbers and the credits say
         return out
 
+    def context_tokens(self, log_path, conv):
+        for j in _json_from_end(log_path, '"assistant"'):
+            u = (j.get("message") or {}).get("usage") if j.get("type") == "assistant" else None
+            if u and not j.get("error"):
+                return sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
+                                                        "cache_creation_input_tokens", "output_tokens"))
+        return 0
+
     def live_quota(self, log_path, conv):
         for ln in reversed(_tail_lines(log_path)):
             if not ln.startswith('{"type":"rate_limit_event"'):
@@ -308,6 +345,7 @@ def _toml_key(k: str) -> str:
 class CodexAdapter(Adapter):
     name = "codex"
     binary = "codex"
+    compacted_mark = '"type": "compacted"'  # codex_compact.py's
 
     def argv(self, *, kind, conv, fork_src, model, system, writable, permissions, hook="", cwd="",
              mcp="browser", effort="", **_):
@@ -326,18 +364,7 @@ class CodexAdapter(Adapter):
         a += ["--json", "--skip-git-repo-check"]
         if model:
             a += ["-m", model]
-        if effort:
-            a += ["-c", "model_reasoning_effort=" + toml_str(effort)]
-        a += ["-c", "developer_instructions=" + toml_str(system)]
-        # worker spec: no tool that asks the user, not the coordinator's skill
-        a += ["-c", "tools.experimental_request_user_input.enabled=false",
-              "-c", 'skills.config=[{name="swarm",enabled=false}]']
-        mcp = worker_mcp(mcp)
-        if mcp != "all":
-            a += ["--disable", "apps"]  # ChatGPT connectors
-            for name in _codex_mcp_servers():
-                if mcp == "none" or not BROWSER_MCP_RE.search(name):
-                    a += ["-c", f"mcp_servers.{_toml_key(name)}.enabled=false"]
+        a += self._config(system, mcp, effort)
         if hook:
             for event, ev in (("PostToolUse", "step"), ("Stop", "stop")):
                 cmd = toml_str(hook_command(hook, ev, "codex"))
@@ -391,6 +418,36 @@ class CodexAdapter(Adapter):
             if quota.exhausted_record(rec) or QUOTA_RE.search(out["error"]):
                 out["quota"] = True
         return out
+
+    def _config(self, system: str, mcp: str, effort: str) -> list[str]:
+        a = []
+        if effort:
+            a += ["-c", "model_reasoning_effort=" + toml_str(effort)]
+        a += ["-c", "developer_instructions=" + toml_str(system)]
+        # worker spec: no tool that asks the user, not the coordinator's skill
+        a += ["-c", "tools.experimental_request_user_input.enabled=false",
+              "-c", 'skills.config=[{name="swarm",enabled=false}]']
+        mcp = worker_mcp(mcp)
+        if mcp != "all":
+            a += ["--disable", "apps"]  # ChatGPT connectors
+            for name in _codex_mcp_servers():
+                if mcp == "none" or not BROWSER_MCP_RE.search(name):
+                    a += ["-c", f"mcp_servers.{_toml_key(name)}.enabled=false"]
+        return a
+
+    def compact_argv(self, *, conv, model, system, mcp="browser", effort="", **_):
+        a = [sys.executable, str(Path(__file__).with_name("codex_compact.py")), conv]
+        if model:
+            a += ["-c", "model=" + toml_str(model)]
+        return a + self._config(system, mcp, effort)
+
+    def context_tokens(self, log_path, conv):
+        path = codex_rollout(conv) if conv else ""
+        for j in _json_from_end(path, '"token_count"') if path else ():
+            info = (j.get("payload") or {}).get("info")
+            if info:
+                return int((info.get("last_token_usage") or {}).get("total_tokens") or 0)
+        return 0
 
     def live_quota(self, log_path, conv):
         if not conv:  # a first turn: the thread's id is at the top of its log
@@ -524,6 +581,7 @@ class AgyAdapter(Adapter):
     swarm's hooks (PreInvocation = head hook + wait check, Stop = park guard).
     """
     name = "agy"
+    compacted_mark = '"step_type":"checkpoint"'
 
     @property
     def binary(self) -> str:
@@ -583,7 +641,6 @@ class AgyAdapter(Adapter):
         denied (headless), so a worker cannot leave the sandbox."""
         if permissions == "bypass" or not _agy_sandbox_ok():
             return ["--dangerously-skip-permissions"]
-        import sys
         from .store import state_root
         skill = Path(__file__).resolve().parents[2]
         allow = [f"write_file({w})" for w in writable]
@@ -611,6 +668,17 @@ class AgyAdapter(Adapter):
             a += ["--model", model]
         a += self.permission_args(permissions, writable)
         return a
+
+    def compact_argv(self, **kw):
+        # with --mode, agy hands "/compact" to the model as text
+        return [x for x in self.argv(**kw) if x not in ("--disable-slash-commands", "--mode", "accept-edits")]
+
+    def context_tokens(self, log_path, conv):
+        for j in _json_from_end(log_path, '"usage"'):
+            u = (j.get("step_update") or {}).get("usage")
+            if u:
+                return sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_tokens", "output_tokens"))
+        return 0
 
     def stdin_text(self, prompt: str) -> str:
         return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -745,6 +813,7 @@ class FakeAdapter(Adapter):
     the way Claude Code does (APIARY_FAKE_HOOK) and reports quota like Claude's
     stream-json (`RATE_LIMIT <rate_limit_info JSON>` lines)."""
     name = "fake"
+    compacted_mark = "COMPACTED"
 
     def __init__(self, binary: str = ""):
         self.binary = binary
@@ -760,6 +829,12 @@ class FakeAdapter(Adapter):
         if hook:
             a += [hook]
         return a
+
+    def compact_argv(self, **kw):
+        return self.argv(**{**kw, "kind": "compact"})
+
+    def context_tokens(self, log_path, conv):
+        return next((int(ln[8:]) for ln in reversed(_tail_lines(log_path)) if ln.startswith("CONTEXT ")), 0)
 
     def parse(self, log_path):
         out = {"session_id": "", "error": "", "quota": False, "result": "", "cost": 0.0, "rate_limit": None}

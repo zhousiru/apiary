@@ -529,5 +529,87 @@ class AgySpec(Base):
             self.assertEqual(ur.call_count, 2)
 
 
+class Compaction(Base):
+    """How each harness compacts a conversation, and tells its size and that it worked."""
+    KW = dict(kind="resume", conv="C1", fork_src="", model="m", system="SYS", writable=["/sw"], permissions="bypass",
+              hook="python3 /x/hook")
+
+    def log(self, *lines):
+        p = self.root / "t.log"
+        p.write_text("\n".join(json.dumps(x, separators=(",", ":")) for x in lines) + "\n")
+        return p
+
+    def test_claude(self):
+        ad = adapters.ClaudeAdapter()
+        kw = {**self.KW, "cwd": str(self.root)}
+        self.assertEqual(ad.compact_argv(**kw), ad.argv(**kw))  # the same run, so the cache serves it
+        usage = {"input_tokens": 2, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 500_000,
+                 "output_tokens": 98}
+        log = self.log({"type": "assistant", "message": {"usage": usage}},
+                       {"type": "assistant", "error": "rate_limit", "message": {"usage": {"input_tokens": 0}}},
+                       {"type": "result", "usage": {"input_tokens": 9}})
+        self.assertEqual(ad.context_tokens(log, "C1"), 502_100)
+        self.assertEqual(ad.context_tokens(self.root / "none", "C1"), 0)
+        self.assertIn(ad.compacted_mark, self.log({"type": "system", "subtype": "compact_boundary"}).read_text())
+
+    def test_agy(self):
+        ad = adapters.AgyAdapter()
+        kw = {**self.KW, "member": "w", "swarm_dir": str(self.root), "permissions": "auto"}
+        with mock.patch.object(adapters, "_agy_sandbox_ok", return_value=True):
+            turn, compact = ad.argv(**kw), ad.compact_argv(**kw)
+        # either of these makes "/compact" a text for the model
+        self.assertEqual([x for x in turn if x not in compact], ["--disable-slash-commands", "--mode", "accept-edits"])
+        log = self.log({"event": "step_update", "step_update": {"usage": {
+                            "input_tokens": 3000, "cache_read_tokens": 400_000, "output_tokens": 7}}},
+                       {"event": "result", "result": {"usage": {"input_tokens": 9_000_000}}})
+        self.assertEqual(ad.context_tokens(log, "C1"), 403_007)
+
+    def test_codex(self):
+        ad = adapters.CodexAdapter()
+        a = ad.compact_argv(**self.KW, effort="high")
+        self.assertEqual((a[2], a[3:5]), ("C1", ["-c", 'model="m"']))
+        self.assertIn('developer_instructions="SYS"', a)
+        log = self.log({"payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 240_000}}}},
+                       {"payload": {"type": "token_count", "info": None}})
+        with mock.patch.object(adapters, "codex_rollout", return_value=str(log)):
+            self.assertEqual(ad.context_tokens(self.root / "none", "C1"), 240_000)
+
+    def codex(self, status):
+        """Run codex_compact.py against a scripted app server."""
+        import subprocess
+        (self.root / "bin").mkdir(exist_ok=True)
+        exe = self.root / "bin" / "codex"
+        exe.write_text(f"""#!{sys.executable}
+import json, sys
+for line in sys.stdin:
+    j = json.loads(line)
+    if j["method"] == "thread/resume" and j["params"]["threadId"] != "C1":
+        print(json.dumps({{"id": j["id"], "error": {{"message": "no such thread"}}}}), flush=True)
+    elif "id" in j:
+        print(json.dumps({{"id": j["id"], "result": {{}}}}), flush=True)
+    if j["method"] == "thread/compact/start":
+        turn = {{"status": "{status}", "error": {{"message": "usage limit"}} if "{status}" == "failed" else None}}
+        print(json.dumps({{"method": "turn/completed", "params": {{"turn": turn}}}}), flush=True)
+""")
+        exe.chmod(0o755)
+        env = {**os.environ, "PATH": f"{exe.parent}:{os.environ['PATH']}"}
+
+        def run(thread):
+            argv = adapters.CodexAdapter().compact_argv(**{**self.KW, "conv": thread})
+            log = self.root / "c.log"
+            log.write_text(subprocess.run(argv, capture_output=True, text=True, env=env, timeout=30).stdout)
+            with mock.patch.object(adapters, "codex_rollout", return_value=""):
+                return adapters.CodexAdapter.compacted_mark in log.read_text(), adapters.CodexAdapter().parse(log)
+        return run
+
+    def test_codex_app_server(self):
+        done, res = self.codex("completed")("C1")
+        self.assertEqual((done, res["session_id"], res["error"]), (True, "C1", ""))
+        done, res = self.codex("failed")("C1")
+        self.assertEqual((done, res["error"], res["quota"]), (False, "usage limit", True))
+        done, res = self.codex("completed")("C2")
+        self.assertEqual((done, res["error"]), (False, "no such thread"))
+
+
 if __name__ == "__main__":
     unittest.main()

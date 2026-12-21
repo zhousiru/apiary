@@ -328,7 +328,7 @@ class E2E(unittest.TestCase):
                     "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": reset, "status": "rejected"}}}
         self.set_rules([
             {"member": "q", "when": START, "rate_limit": rejected, "error": "You've hit your 5-hour limit"},
-            {"member": "q", "when": "ran out of quota", "post": "@coordinator [done] after the reset"},
+            {"member": "q", "when": "The pause is over", "post": "@coordinator [done] after the reset"},
         ])
         self.sw("swarm", "add", "--name", "q", "--model", "fake:a", "--brief", "go")
         self.assertTrue(self.wait_for(lambda: self.roster()["members"]["q"].get("quota_pause")))
@@ -347,13 +347,13 @@ class E2E(unittest.TestCase):
         near = {"status": "allowed_warning", "unifiedWindows": {"five_hour": {"utilization": 0.96, "resetsAt": reset}}}
         self.set_rules([
             {"member": "w", "when": START, "rate_limit": near, "sh": "sleep 2.5", "post": "status: step one"},
-            {"member": "w", "when": "came close to it", "post": "@coordinator [done] step two"},
+            {"member": "w", "when": "The pause is over", "post": "@coordinator [done] step two"},
         ])
         self.sw("swarm", "add", "--name", "w", "--model", "fake:a", "--brief", "go")
         self.js("swarm", "reserve", "--harness", "fake")
         self.assertTrue(self.wait_for(lambda: self.roster()["members"]["w"].get("quota_pause")))
-        self.assertEqual(self.turn("w", 0)["ended"], "hook: paused to keep the rest of the plan's quota for the "
-                                                     "coordinator")
+        self.assertEqual(self.turn("w", 0)["ended"], "hook: paused until the quota resets; you are told when "
+                                                     "to go on")
         self.assertEqual(self.roster()["members"]["w"]["last_error"], "")
         self.wait_until_posted("step two")
         self.assertGreaterEqual(time.time(), reset)

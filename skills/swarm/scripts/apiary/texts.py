@@ -42,9 +42,11 @@ QUOTA_LOW_NO_RESET = ("[quota] model {model} is low on quota ({remaining} remain
                       "swarm{{action:\"models\"}} or switch models with swarm{{action:\"model\"}}.")
 
 # apiary: a pause that ran out resumes the member (wake.quota_hold)
-QUOTA_RESUMED = ("[quota] You were paused because the model {model} ran out of quota or came close to it; it should "
-                 "be available again. If your assignment is unfinished, carry on with it where you left off; otherwise call "
-                 "swarm_wait.")
+QUOTA_RESUMED = ("[quota] The pause is over: {model} has quota again. Go on with your part where you left off; if it is "
+                 "finished, call swarm_wait.")
+# apiary: its conversation was compacted before the pause (supervisor.compacts)
+COMPACTED = ("[swarm] Your conversation was compacted during the pause. Read your brief again{brief} and check what "
+             "your working copy holds before you go on.")
 QUOTA_PAUSED = "[quota] paused for quota: {members}. They resume by themselves then."
 # the reserve reached on a weekly limit: days, so the user decides
 QUOTA_WEEKLY = ("[quota] {left} of the {harness} plan's weekly quota is left, so the workers on it are paused until "
@@ -104,6 +106,10 @@ def quota_resumed(model: str) -> str:
     return QUOTA_RESUMED.format(model=model)
 
 
+def compacted(brief_seq: int) -> str:
+    return COMPACTED.format(brief=f" (#{brief_seq})" if brief_seq else "")
+
+
 def quota_weekly(left: float, harness: str, resets: str) -> str:
     return QUOTA_WEEKLY.format(left=f"{left:.0%}", harness=harness, resets=resets)
 
@@ -145,7 +151,8 @@ def worker_channels_paragraph(channels) -> str:
 # The reason a harness hook gives when it ends a worker's turn (agy's wait
 # check hook terminates the execution; nothing is shown to the model).
 WAIT_ENDED = "swarm_wait ended the turn"
-RESERVE_ENDED = "paused to keep the rest of the plan's quota for the coordinator"
+COMPACT_ONLY = "this run only compacts the conversation"
+RESERVE_ENDED = "paused until the quota resets; you are told when to go on"
 SELF_SWITCH_ENDED = "your model switch ended the turn"
 # A Claude Code coordinator is woken only by its background swarm_wait (agy
 # rings the conversation itself): said once per head when it ends a turn with

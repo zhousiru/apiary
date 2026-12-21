@@ -25,7 +25,9 @@ invocations (claude -p / codex exec / agy --input-format stream-json):
 - while turns run, the quota numbers they report are followed: once the plan
   the coordinator runs on is down to its reserve (quota.reserve_pause), its
   workers' turns end after their current step (the step hook) and none starts
-  until the reset; a weekly limit is told to the coordinator;
+  until the reset; a weekly limit is told to the coordinator; a long
+  conversation whose prompt cache would not outlive that pause is compacted
+  first, while the cache still serves it (compacts);
 - a nudge (a post naming a working member) never interrupts a turn; it rings
   a member whose turn is not running (agy's idle probe);
 - Codex coordinators get their rings queued into their own session (`codex
@@ -67,6 +69,10 @@ HOOK = SCRIPTS / "hook"
 WEB_DIR = SKILL_DIR / "web"
 MAX_RUNNING = int(os.environ.get("APIARY_MAX_RUNNING", "16"))
 QUOTA_WATCH_S = float(os.environ.get("APIARY_QUOTA_WATCH", "5"))
+# A conversation is compacted before a pause from this size on. It pays for itself
+# from about 90k; the margin is for the details a summary loses.
+COMPACT_MIN_TOKENS = int(os.environ.get("APIARY_COMPACT_MIN", "200000"))
+COMPACT_TIMEOUT_S = 600.0
 IDLE_EXIT_S = float(os.environ.get("APIARY_IDLE_EXIT", "120"))
 
 
@@ -253,8 +259,10 @@ class Supervisor:
             if p["popen"] is not None:
                 rc = p["popen"].poll()
                 if rc is None:
+                    self.limit_compaction(n, p)
                     continue
             elif view.pid_alive(p["pid"]):
+                self.limit_compaction(n, p)
                 continue
             else:
                 rc = -1
@@ -273,6 +281,8 @@ class Supervisor:
         self.quota_watched = now()
         shared = {}
         for n, p in self.procs.items():
+            if p["kind"] == "compact":  # what the reserve is for
+                continue
             m = data["members"].get(n) or {}
             harness = models.harness_of(m)
             lines = quota.reserve_lines(data, harness)
@@ -297,6 +307,49 @@ class Supervisor:
                     self.tell_weekly(d, pause)
                 log(f"{n}: {pause['left']:.0%} of the quota is left; its turn ends after this step")
 
+    # ------------------------------------------------------------- compaction
+    @staticmethod
+    def compacts(m: dict, pause: dict) -> bool:
+        """Whether to compact a member's conversation before this pause: it is long,
+        and its prompt cache is still there but will not be at the resume."""
+        ad = adapters.ADAPTERS.get(models.harness_of(m))
+        if ad is None or not ad.compacted_mark or not m.get("started") or not m.get("turn_log") or \
+                m.get("turn_kind") == "compact" or m.get("revive"):  # revive: another model has no cache of it
+            return False
+        ended = float(m.get("turn_ended") or 0)
+        if not now() - ended < ad.cache_s <= pause["until"] + quota.RESET_GRACE_S - ended:
+            return False
+        return ad.context_tokens(Path(m["turn_log"]), m.get("conversation_id") or "") >= COMPACT_MIN_TOKENS
+
+    def start_compaction(self, n: str) -> None:
+        sw = self.sw
+        with sw.locked():
+            data = sw.load()
+            m = data["members"][n]
+            m["quota_pause"].pop("compact", None)  # tried once: a failure leaves a plain pause
+            ad = adapters.ADAPTERS[models.harness_of(m)]
+            stem = f"{n}.{int(m.get('turns') or 0)}.compact"
+            try:
+                p = self.spawn(n, m, data, ad, "compact", m.get("conversation_id") or "", "/compact", stem)
+            except OSError as e:
+                sw.save(data)
+                log(f"{n}: could not compact: {e}")
+                return
+            m.update({"pid": p.pid, "turn_kind": "compact", "compact_step": False,
+                      "turn_log": str(sw.logs / f"{stem}.log"), "turn_started": now()})
+            sw.save(data)
+        log(f"{n}: compacting before the pause, pid {p.pid}")
+
+    @staticmethod
+    def limit_compaction(n: str, p: dict) -> None:
+        """A compaction that hangs must not hold its member past the reset."""
+        if p["kind"] == "compact" and now() - p["started"] > COMPACT_TIMEOUT_S:
+            log(f"{n}: the compaction takes too long; stopping it")
+            try:
+                os.killpg(p["pid"], signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
     @staticmethod
     def tell_weekly(d: dict, pause: dict) -> None:
         """A weekly reserve holds workers for days: the coordinator hears of it, once per reset."""
@@ -313,7 +366,8 @@ class Supervisor:
             if n == "coordinator" or board.is_killed(m) or m.get("attached"):
                 continue
             if n in self.procs:
-                if m.get("nudges"):  # agy's idle probe: a member mid-turn is never interrupted
+                if m.get("nudges") and self.procs[n]["kind"] != "compact":
+                    # agy's idle probe: a member mid-turn is never interrupted
                     with self.sw.edit() as d:
                         d["members"][n]["nudges"] = []
                 continue
@@ -322,12 +376,16 @@ class Supervisor:
             if float(m.get("backoff_until") or 0) > now():
                 continue
             if wake.quota_hold(m, models.join(*models.run_model(m)), now()):
+                if m["quota_pause"].get("compact"):
+                    self.start_compaction(n)
+                    running += 1
                 continue
             reason = self.due(m)
             if reason:
                 harness, bare = models.run_model(m)
                 pause = quota.reserve_pause(models.join(harness, bare), quota.reserve_lines(data, harness), now())
                 if pause:
+                    pause["compact"] = self.compacts(m, pause)
                     with self.sw.edit() as d:
                         d["members"][n]["quota_pause"] = pause
                         self.tell_weekly(d, pause)
@@ -378,7 +436,7 @@ class Supervisor:
                 m["last_error"] = f"harness {m.get('harness')} unavailable"
                 sw.save(data)
                 return
-            harness, bare = models.run_model(m)
+            harness = models.run_model(m)[0]
             if reason in ("tick", "quota") and m.get("tick"):  # the resume stands in for missed ticks
                 m["tick"]["next"] = now() + float(m["tick"].get("every", 180))
             pause = m.pop("quota_pause", None)
@@ -397,6 +455,8 @@ class Supervisor:
                 w = quota.low_warning(sw, m.get("model") or "")
                 if w:
                     lines.append(w)
+            if m.get("compacted"):
+                lines.append(texts.compacted(int(m.get("brief_seq") or 0)))
             hit = wake.nudge(n, m, msgs, head, reg)
             if head == 0:
                 lines.append(texts.HEAD_NOTHING)
@@ -404,38 +464,13 @@ class Supervisor:
                 lines.append(texts.head_line(head, int(m.get("last_read_seq") or 0)))
             prompt = text + ("\n\n" + "\n".join(lines) if lines else "")
             turn = int(m.get("turns") or 0) + 1
-            logp = sw.logs / f"{n}.{turn}.log"
-            inp = sw.logs / f"{n}.{turn}.in"
-            inp.write_text(ad.stdin_text(prompt))
             conv = m.get("conversation_id") or ""
             if kind != "resume" and harness == "codex":
                 conv = ""
-            workdir = m.get("workdir") or data["cwd"]
-            writable = [str(sw.dir)]
-            if m.get("workspace_mode") == "share":
-                from .workspace import git_common_dir
-                gd = git_common_dir(workdir)
-                if gd:
-                    writable.append(gd)
-            perms = m.get("permissions") or "auto"
-            if perms == "bypass" and not grants.granted(sw.id, n):
-                # members.json is writable from a worker's sandbox; the ledger is not (grants.py)
-                log(f"{n}: permissions bypass is not in the grants ledger; running it sandboxed (auto)")
-                perms = "auto"
-            argv = ad.argv(kind=kind, conv=conv, fork_src=m.get("fork_src", ""), model=bare,
-                           system=system_prompt(sw, n, m), writable=writable,
-                           permissions=perms, hook=hook_prefix(), cwd=workdir,
-                           member=n, swarm_dir=str(sw.dir), mcp=m.get("mcp", "browser"),
-                           effort=m.get("effort", ""))
-            env = adapters.worker_env(os.environ, {
-                "SWARM_ID": sw.id, "SWARM_MEMBER": n, "SWARM_BIN": str(BIN),
-                "SWARM_DIR": str(sw.dir), "APIARY_HOME": str(state_root())})
             try:
-                with open(inp) as fin, open(logp, "wb") as fout:
-                    p = subprocess.Popen(argv, cwd=workdir, stdin=fin, stdout=fout,
-                                         stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                p = self.spawn(n, m, data, ad, kind, conv, prompt, f"{n}.{turn}")
             except OSError as e:
-                m["last_error"] = f"could not start {argv[0]}: {e}"
+                m["last_error"] = f"could not start {harness}: {e}"
                 m["backoff_until"] = now() + 60
                 if pause:
                     m["quota_pause"] = pause
@@ -444,13 +479,46 @@ class Supervisor:
                 sw.save(data)
                 log(f"{n}: {m['last_error']}")
                 return
-            self.procs[n] = {"pid": p.pid, "popen": p, "log": logp, "kind": kind,
-                             "started": now(), "reason": reason}
-            m.update({"wake_mode": wake.WORKING, "pid": p.pid, "turns": turn, "turn_log": str(logp),
+            m.update({"wake_mode": wake.WORKING, "pid": p.pid, "turns": turn,
+                      "turn_log": str(sw.logs / f"{n}.{turn}.log"),
                       "turn_kind": kind, "turn_started": now(), "revive": False, "notice": "",
-                      "self_switch": False, "wait_ended": 0})
+                      "self_switch": False, "wait_ended": 0, "compacted": False})
             sw.save(data)
         log(f"{n}: turn {turn} ({kind}, {reason}) pid {p.pid}")
+
+    def spawn(self, n: str, m: dict, data: dict, ad: adapters.Adapter, kind: str, conv: str, prompt: str,
+              stem: str) -> subprocess.Popen:
+        """Run the member's harness on a prompt, logged to logs/<stem>.log. kind:
+        start / resume / fork, or compact (a resume that compacts the conversation)."""
+        sw = self.sw
+        logp, inp = sw.logs / f"{stem}.log", sw.logs / f"{stem}.in"
+        inp.write_text(ad.stdin_text(prompt))
+        workdir = m.get("workdir") or data["cwd"]
+        writable = [str(sw.dir)]
+        if m.get("workspace_mode") == "share":
+            from .workspace import git_common_dir
+            gd = git_common_dir(workdir)
+            if gd:
+                writable.append(gd)
+        perms = m.get("permissions") or "auto"
+        if perms == "bypass" and not grants.granted(sw.id, n):
+            # members.json is writable from a worker's sandbox; the ledger is not (grants.py)
+            log(f"{n}: permissions bypass is not in the grants ledger; running it sandboxed (auto)")
+            perms = "auto"
+        build = ad.compact_argv if kind == "compact" else ad.argv
+        argv = build(kind="resume" if kind == "compact" else kind, conv=conv, fork_src=m.get("fork_src", ""),
+                     model=models.run_model(m)[1], system=system_prompt(sw, n, m), writable=writable,
+                     permissions=perms, hook=hook_prefix(), cwd=workdir,
+                     member=n, swarm_dir=str(sw.dir), mcp=m.get("mcp", "browser"),
+                     effort=m.get("effort", ""))
+        env = adapters.worker_env(os.environ, {
+            "SWARM_ID": sw.id, "SWARM_MEMBER": n, "SWARM_BIN": str(BIN),
+            "SWARM_DIR": str(sw.dir), "APIARY_HOME": str(state_root())})
+        with open(inp) as fin, open(logp, "wb") as fout:
+            p = subprocess.Popen(argv, cwd=workdir, stdin=fin, stdout=fout,
+                                 stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        self.procs[n] = {"pid": p.pid, "popen": p, "log": logp, "kind": kind, "started": now()}
+        return p
 
     def turn_ended(self, n: str, p: dict, rc: int, unseen: bool = False) -> None:
         """Settle a turn from its log. unseen: it ended while no supervisor ran."""
@@ -476,6 +544,12 @@ class Supervisor:
                 sw.save(d)
                 log(f"{n}: turn ended after kill (rc {rc})")
                 return
+            if p.get("kind") == "compact":  # the pause goes on either way
+                m["compacted"] = bool(p.get("log")) and ad.compacted_mark in _read(p["log"])
+                sw.save(d)
+                log(f"{n}: " + ("compacted" if m["compacted"] else
+                                f"compaction failed (rc {rc}): {str(res.get('error'))[:160]}"))
+                return
             ended_by_hook = m.get("wait_ended") == WAIT_CONSUMED or bool(m.get("self_switch"))
             interrupted = unseen and not res.get("result")
             failed = not ended_by_hook and (bool(res.get("error")) or interrupted or
@@ -489,6 +563,7 @@ class Supervisor:
             if m.get("self_switch"):
                 how = "ended on its own model switch"  # no park: it resumes on the new model
             elif stop.pop("done", False) and not res.get("quota"):
+                stop["compact"] = self.compacts(m, stop)
                 m["quota_pause"], m["failures"], m["last_error"] = stop, 0, ""
                 wake.check_stop(n, m, msgs, head, reg, can_block=False)
                 how = f"ended to keep the quota reserve; paused until {quota.format_time(stop['until'])}"

@@ -115,6 +115,13 @@ def worker_step(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
         m = data["members"].get(name)
         if m is None or not B.is_live(m) or m.get("attached"):
             return None
+        if m.get("turn_kind") == "compact":
+            if harness == "agy" and not m.get("compact_step"):  # its hook runs before the compaction itself
+                m["compact_step"] = True
+                sw.save(data)
+                return None
+            # a further step: "/compact" reached the model as text, and it must not go on working
+            return _end_turn(harness, m, texts.COMPACT_ONLY)
         if m.get("self_switch"):
             return _end_turn(harness, m, texts.SELF_SWITCH_ENDED)
         if m.get("wait_ended") == WAIT_PENDING and m.get("wake_mode") in wake.PARKED:
@@ -148,7 +155,7 @@ def worker_stop(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
         data = sw.load()
         m = data["members"].get(name)
         if m is None or not B.is_live(m) or m.get("self_switch") or m.get("attached") or \
-                (m.get("quota_stop") or {}).get("done"):
+                m.get("turn_kind") == "compact" or (m.get("quota_stop") or {}).get("done"):
             return None  # calledSelfModelSwitch: no park, the supervisor resumes it on the new model
         msgs = sw.messages()
         head = sw.head()

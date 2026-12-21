@@ -32,7 +32,9 @@ supervisor keep it asleep until then and resume it.
 
 The reserve: workers on the coordinator's plan are paused the same way a
 little before the limit, so that the coordinator and the user can still work
-(`reserve_lines`, `reserve_pause`). Credits that pay switch it off.
+(`reserve_lines`, `reserve_pause`). Credits that pay switch it off. What is left
+also pays for compacting a long conversation whose prompt cache would not
+outlive the pause (supervisor.compacts): resuming it whole costs far more.
 """
 
 from __future__ import annotations
