@@ -13,10 +13,10 @@ Once the workers are added, write the plan with
 `plan.json`):
 
 ```json
-{"goal": {"title": "Fix Hub split pane layouts", "line": "Audit, fix, then verify in both themes."},
- "tasks": {"auditor": "Audit split panes across states", "fixer": "Put split panes in one card"},
- "threads": [{"id": "t-split", "title": "Split pane cards", "goal": "Panes share one card with clean headers.",
-              "tasks": ["auditor", "fixer"]}]}
+{"goal": {"title": "Add import and export to projects", "line": "Both directions work from the project page."},
+ "tasks": {"import": "Import a project from a file", "export": "Export a project to a file"},
+ "threads": [{"id": "t-files", "title": "Project files", "goal": "A project survives export and import.",
+              "tasks": ["import", "export"]}]}
 ```
 
 -   `goal.title` is 4 to 8 words and `goal.line` at most 12.
