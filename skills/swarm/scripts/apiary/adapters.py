@@ -97,6 +97,7 @@ class Adapter:
     cache_s = 1800.0
     # What the log of a compaction holds once it worked ("" = cannot compact).
     compacted_mark = ""
+    readable_summary = False  # whether summary() can read what a compaction wrote
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
@@ -128,6 +129,14 @@ class Adapter:
     def context_tokens(self, log_path: Path, conv: str) -> int:
         """The size of the conversation after the turn in this log (0 = unknown)."""
         return 0
+
+    def transcript(self, conv: str) -> str:
+        """The file the harness keeps this conversation in ("" = not found)."""
+        return ""
+
+    def summary(self, conv: str) -> str:
+        """The summary its last compaction left in the transcript, "" without one."""
+        return ""
 
     def live_quota(self, log_path: Path, conv: str) -> dict | None:
         """The newest quota numbers a running turn has reported (a harness
@@ -176,6 +185,29 @@ def _tail_lines(path: Path, nbytes: int = 400_000) -> list[str]:
         return []
 
 
+def _text(content) -> str:
+    """The text of a message's content, a string or blocks."""
+    if isinstance(content, str):
+        return content
+    return "".join(x.get("text") or "" for x in content or [] if isinstance(x, dict))
+
+
+def _last_line(path: str, mark: str, get) -> str:
+    """get(line) of the last JSON line with `mark` for which it is not empty."""
+    out = ""
+    try:
+        with open(path, errors="replace") as f:
+            for ln in f:
+                if mark in ln:
+                    try:
+                        out = get(json.loads(ln)) or out
+                    except (ValueError, AttributeError):
+                        pass
+    except OSError:
+        pass
+    return out
+
+
 def _json_from_end(path: str | Path, mark: str, nbytes: int = 4_000_000):
     """The JSON lines at the end of a log that hold `mark`, the last one first."""
     for ln in reversed(_tail_lines(Path(path), nbytes)):
@@ -193,6 +225,7 @@ class ClaudeAdapter(Adapter):
     binary = "claude"
     cache_s = 3600.0
     compacted_mark = '"subtype":"compact_boundary"'
+    readable_summary = True
 
     def new_conversation_id(self) -> str:
         return str(uuid.uuid4())
@@ -302,6 +335,16 @@ class ClaudeAdapter(Adapter):
                 return sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
                                                         "cache_creation_input_tokens", "output_tokens"))
         return 0
+
+    def transcript(self, conv):
+        return claude_transcript(conv)
+
+    def summary(self, conv):
+        text = _last_line(self.transcript(conv), '"isCompactSummary":true', lambda j: j.get("isCompactSummary") and
+                          _text((j.get("message") or {}).get("content")))
+        # without what it says to a session that goes on
+        return text.partition("\nSummary:\n")[2].partition("\nIf you need specific details from before compaction")[0] \
+            .strip() or text
 
     def live_quota(self, log_path, conv):
         for ln in reversed(_tail_lines(log_path)):
@@ -449,6 +492,9 @@ class CodexAdapter(Adapter):
                 return int((info.get("last_token_usage") or {}).get("total_tokens") or 0)
         return 0
 
+    def transcript(self, conv):
+        return codex_rollout(conv) if conv else ""  # its summaries are encrypted
+
     def live_quota(self, log_path, conv):
         if not conv:  # a first turn: the thread's id is at the top of its log
             try:
@@ -582,6 +628,7 @@ class AgyAdapter(Adapter):
     """
     name = "agy"
     compacted_mark = '"step_type":"checkpoint"'
+    readable_summary = True
 
     @property
     def binary(self) -> str:
@@ -672,6 +719,16 @@ class AgyAdapter(Adapter):
     def compact_argv(self, **kw):
         # with --mode, agy hands "/compact" to the model as text
         return [x for x in self.argv(**kw) if x not in ("--disable-slash-commands", "--mode", "accept-edits")]
+
+    def transcript(self, conv):
+        p = Path.home() / ".gemini" / "antigravity-cli" / "brain" / conv / ".system_generated" / "logs" / \
+            "transcript_full.jsonl"
+        return str(p) if conv and p.is_file() else ""
+
+    def summary(self, conv):
+        text = _last_line(self.transcript(conv), '"CHECKPOINT"', lambda j: j.get("type") == "CHECKPOINT" and
+                          str(j.get("content") or ""))
+        return text.partition("<summary>")[2].partition("</summary>")[0].strip() or text
 
     def context_tokens(self, log_path, conv):
         for j in _json_from_end(log_path, '"usage"'):
@@ -883,18 +940,23 @@ def detect_caller() -> dict:
     return {"harness": "other", "session_id": ""}
 
 
+def claude_transcript(session_id: str) -> str:
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    files = glob.glob(os.path.join(base, "projects", "*", session_id + ".jsonl")) if session_id else []
+    return files[0] if files else ""
+
+
 def detect_model(harness: str, session_id: str) -> str:
     """Best effort: the model the caller's own session is running on."""
     if not session_id:
         return ""
     try:
         if harness == "claude":
-            base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
-            files = glob.glob(os.path.join(base, "projects", "*", session_id + ".jsonl"))
-            if not files:
+            path = claude_transcript(session_id)
+            if not path:
                 return ""
             model = ""
-            with open(files[0], "rb") as f:
+            with open(path, "rb") as f:
                 f.seek(0, 2)
                 f.seek(max(0, f.tell() - 400_000))
                 for ln in f.read().decode(errors="replace").splitlines():

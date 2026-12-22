@@ -122,8 +122,8 @@ def worker_step(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
                 return None
             # a further step: "/compact" reached the model as text, and it must not go on working
             return _end_turn(harness, m, texts.COMPACT_ONLY)
-        if m.get("self_switch"):
-            return _end_turn(harness, m, texts.SELF_SWITCH_ENDED)
+        if m.get("switch"):
+            return _end_turn(harness, m, texts.SWITCH_ENDED)
         if m.get("wait_ended") == WAIT_PENDING and m.get("wake_mode") in wake.PARKED:
             m["wait_ended"] = WAIT_CONSUMED
             sw.save(data)
@@ -154,9 +154,9 @@ def worker_stop(sw: Swarm, name: str, harness: str, inp: dict) -> dict | None:
     with sw.locked():
         data = sw.load()
         m = data["members"].get(name)
-        if m is None or not B.is_live(m) or m.get("self_switch") or m.get("attached") or \
+        if m is None or not B.is_live(m) or m.get("switch") or m.get("attached") or \
                 m.get("turn_kind") == "compact" or (m.get("quota_stop") or {}).get("done"):
-            return None  # calledSelfModelSwitch: no park, the supervisor resumes it on the new model
+            return None  # agy's calledSelfModelSwitch: no park, the supervisor resumes it on the new model
         msgs = sw.messages()
         head = sw.head()
         reg = B.registry(msgs)

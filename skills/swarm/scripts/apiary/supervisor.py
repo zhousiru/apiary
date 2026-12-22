@@ -30,6 +30,8 @@ invocations (claude -p / codex exec / agy --input-format stream-json):
   outlive that pause is compacted first, while the cache still serves it and
   the plan is above its reserve (compacts); a pause longer than a 5-hour window
   is told to the coordinator, for the user to choose (tell_long);
+- a member told to change its model ends its turn after its step, has a long
+  conversation compacted on the old one, and goes on on the new one (switch.py);
 - a nudge (a post naming a working member) never interrupts a turn; it rings
   a member whose turn is not running (agy's idle probe);
 - Codex coordinators get their rings queued into their own session (`codex
@@ -59,7 +61,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import adapters, board, grants, models, quota, texts, view, wake
+from . import adapters, board, grants, models, quota, switch, texts, view, wake
 from .clock import parse_board_time
 from .hooks import WAIT_CONSUMED
 from .store import Swarm, live_workers, now, state_root, swarm_path
@@ -71,9 +73,6 @@ HOOK = SCRIPTS / "hook"
 WEB_DIR = SKILL_DIR / "web"
 MAX_RUNNING = int(os.environ.get("APIARY_MAX_RUNNING", "16"))
 QUOTA_WATCH_S = float(os.environ.get("APIARY_QUOTA_WATCH", "5"))
-# A conversation is compacted before a pause from this size on. It pays for itself
-# from about 90k; the margin is for the details a summary loses.
-COMPACT_MIN_TOKENS = int(os.environ.get("APIARY_COMPACT_MIN", "200000"))
 COMPACT_TIMEOUT_S = 600.0
 IDLE_EXIT_S = float(os.environ.get("APIARY_IDLE_EXIT", "120"))
 
@@ -367,16 +366,19 @@ class Supervisor:
         ended = float(m.get("turn_ended") or 0)
         if not now() - ended < ad.cache_s <= pause["until"] + quota.RESET_GRACE_S - ended:
             return False
-        if quota.reserve_pause(pause.get("model") or m.get("model") or "", pause.get("floor"), now()):
+        if not quota.can_compact(pause.get("model") or m.get("model") or "", pause.get("floor"), now()):
             return False  # what is left is the coordinator's
-        return ad.context_tokens(Path(m["turn_log"]), m.get("conversation_id") or "") >= COMPACT_MIN_TOKENS
+        return ad.context_tokens(Path(m["turn_log"]), m.get("conversation_id") or "") >= switch.COMPACT_MIN_TOKENS
 
     def start_compaction(self, n: str) -> None:
         sw = self.sw
         with sw.locked():
             data = sw.load()
             m = data["members"][n]
-            m["quota_pause"].pop("compact", None)  # tried once: a failure leaves a plain pause
+            if m.get("quota_pause"):
+                m["quota_pause"].pop("compact", None)  # tried once: a failure leaves a plain pause
+            if m.get("switch"):
+                m["switch"]["tried"] = True
             ad = adapters.ADAPTERS[models.harness_of(m)]
             stem = f"{n}.{int(m.get('turns') or 0)}.compact"
             try:
@@ -388,7 +390,21 @@ class Supervisor:
             m.update({"pid": p.pid, "turn_kind": "compact", "compact_step": False,
                       "turn_log": str(sw.logs / f"{stem}.log"), "turn_started": now()})
             sw.save(data)
-        log(f"{n}: compacting before the pause, pid {p.pid}")
+        log(f"{n}: compacting before the {'model switch' if m.get('switch') else 'pause'}, pid {p.pid}")
+
+    def switch_model(self, n: str) -> bool:
+        """Take a member that is not mid-turn a step on in its switch; whether that runs a process."""
+        with self.sw.edit() as d:
+            m = d["members"][n]
+            if not m.get("switch"):
+                return False
+            compact = switch.compacts(m, quota.reserve_lines(d, models.harness_of(m)))
+            if not compact:
+                log(f"{n}: {m.get('model')} -> {m['switch']['model']}")
+                switch.apply(self.sw, n, m)
+        if compact:
+            self.start_compaction(n)
+        return compact
 
     @staticmethod
     def limit_compaction(n: str, p: dict) -> None:
@@ -427,6 +443,9 @@ class Supervisor:
                 continue
             if running >= MAX_RUNNING:
                 return
+            if m.get("switch"):
+                running += self.switch_model(n)
+                continue
             if float(m.get("backoff_until") or 0) > now():
                 continue
             if wake.quota_hold(m, models.join(*models.run_model(m)), now()):
@@ -467,8 +486,14 @@ class Supervisor:
 
     def turn_message(self, n: str, m: dict, reason: str, rings: list[int]) -> str:
         if reason == "start":
-            return m.get("first_message") or texts.first_message(n, int(m.get("brief_seq") or 0),
+            text = m.get("first_message") or texts.first_message(n, int(m.get("brief_seq") or 0),
                                                                  m.get("brief") or "")
+            h = m.get("handoff")
+            if h:
+                if m.get("fork_name"):  # the forked conversation stayed on the old harness
+                    text = text.partition("\n\n")[2]
+                text = texts.handoff(h["from"], h["transcript"], _read(Path(h["summary"])) if h["summary"] else "", text)
+            return text
         if reason == "revive":
             return m.get("notice") or texts.model_switch_notice("coordinator", m.get("model") or "")
         if reason == "tick":
@@ -536,7 +561,7 @@ class Supervisor:
             m.update({"wake_mode": wake.WORKING, "pid": p.pid, "turns": turn,
                       "turn_log": str(sw.logs / f"{n}.{turn}.log"),
                       "turn_kind": kind, "turn_started": now(), "revive": False, "notice": "",
-                      "self_switch": False, "wait_ended": 0, "compacted": False})
+                      "wait_ended": 0, "compacted": False})
             sw.save(data)
         log(f"{n}: turn {turn} ({kind}, {reason}) pid {p.pid}")
 
@@ -604,7 +629,7 @@ class Supervisor:
                 log(f"{n}: " + ("compacted" if m["compacted"] else
                                 f"compaction failed (rc {rc}): {str(res.get('error'))[:160]}"))
                 return
-            ended_by_hook = m.get("wait_ended") == WAIT_CONSUMED or bool(m.get("self_switch"))
+            ended_by_hook = m.get("wait_ended") == WAIT_CONSUMED or bool(m.get("switch"))
             interrupted = unseen and not res.get("result")
             failed = not ended_by_hook and (bool(res.get("error")) or interrupted or
                                             (rc not in (0, None, -1) and not res.get("result")))
@@ -614,8 +639,8 @@ class Supervisor:
             m["nudges"] = []  # mid-turn nudges: ParkOnStop / the hooks covered them
             how = "ended"
             stop = m.pop("quota_stop", None) or {}
-            if m.get("self_switch"):
-                how = "ended on its own model switch"  # no park: it resumes on the new model
+            if m.get("switch"):
+                how = "ended for a model switch"  # no park: it resumes on the new model
             elif stop.pop("done", False) and not res.get("quota"):
                 stop["compact"] = self.compacts(m, stop)
                 m["quota_pause"], m["failures"], m["last_error"] = stop, 0, ""

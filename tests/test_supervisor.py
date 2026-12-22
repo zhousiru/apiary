@@ -11,8 +11,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/swarm/scripts"))
 
-from apiary import adapters, hooks, manage, supervisor, tools, view  # noqa: E402
-from tests.test_tools import Base  # noqa: E402
+from apiary import adapters, hooks, manage, supervisor, switch, tools, view  # noqa: E402
+from tests.test_tools import Base, _Claude  # noqa: E402
 
 
 class CodexCoordinator(Base):
@@ -369,6 +369,10 @@ class Compaction(Base):
         pause = {"model": "fake:a", "until": time.time() + 7200}
         self.assertTrue(self.sup.compacts(m, pause))
         self.assertFalse(self.sup.compacts(m, dict(pause, floor=[0.05, 0.02])))
+        for used, out in ((0.98, True), (0.99, False)):  # of the week, half the reserve is enough
+            supervisor.quota.record("fake", supervisor.quota.from_claude({"unifiedWindows": {
+                "seven_day": {"utilization": used, "resetsAt": int(time.time()) + 86400}}}))
+            self.assertEqual(self.sup.compacts(m, dict(pause, floor=[0.05, 0.02])), out)
 
     def test_compacts_once_then_sleeps_and_says_so_at_the_resume(self):
         self.stopped()
@@ -547,6 +551,141 @@ class LanAddress(unittest.TestCase):
         with mock.patch.object(supervisor.subprocess, "run", return_value=out), \
                 mock.patch.object(supervisor.socket, "socket", side_effect=OSError):
             self.assertEqual(supervisor.lan_ip(), "198.18.0.1")  # nothing better: still a link
+
+
+
+class Switch(Base):
+    """swarm model: a long conversation is compacted on the old model first, and
+    another harness gets the brief, the summary and the transcript."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("w", brief="build the thing")
+        os.environ["SWARM_ID"] = self.sw().id
+        self.runs = []
+
+        def argv(ad, **kw):
+            self.runs.append((ad.name, kw["kind"], kw["model"]))
+            return ["echo", self.output]
+        self.output = "COMPACTED"
+        self.transcript = Path(self.tmp.name) / "conv.jsonl"
+        self.transcript.write_text("{}\n")
+        for p in (mock.patch.object(supervisor, "log"), mock.patch.object(adapters.FakeAdapter, "argv", argv),
+                  mock.patch.object(_Claude, "argv", argv),
+                  mock.patch.object(adapters.FakeAdapter, "transcript", lambda *_: str(self.transcript)),
+                  mock.patch.object(adapters.FakeAdapter, "summary", lambda *_: "half done"),
+                  mock.patch.object(adapters.FakeAdapter, "readable_summary", True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.sup = supervisor.Supervisor(self.sw())
+
+    def ran(self, context=300_000, **row):
+        """w has had a turn and sleeps."""
+        log = self.sw().logs / "w.1.log"
+        log.write_text(f"CONTEXT {context}\n")
+        with self.sw().edit() as d:
+            d["members"]["w"].update({"model": "fake:a", "desired_model": "fake:a", "turns": 1, "started": True,
+                                      "conversation_id": "C1", "turn_log": str(log), "turn_ended": time.time(),
+                                      "turn_kind": "start", "wake_mode": "mentions", **row})
+
+    def step(self):
+        """The supervisor's next tick, and the end of what it ran."""
+        self.sup.schedule(self.sw().load())
+        for p in self.sup.procs.values():
+            p["popen"].wait()
+        self.sup.reap()
+
+    def test_a_long_conversation_is_compacted_first(self):
+        self.ran()
+        self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "fake:b")["status"], "switching")
+        self.step()
+        self.assertEqual((self.runs, self.roster()["w"]["model"]), ([("fake", "compact", "a")], "fake:a"))
+        self.step()
+        w = self.roster()["w"]
+        self.assertEqual((w["model"], w["conversation_id"]), ("fake:b", "C1"))
+        self.assertNotIn("switch", w)
+        self.step()
+        self.assertEqual(self.runs[1:], [("fake", "resume", "b")])
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertTrue(prompt.startswith("The coordinator switched you to the model fake:b."))
+        self.assertIn("Your conversation was compacted. Read your brief again (#1)", prompt)
+
+    def test_a_failed_compaction_does_not_hold_the_switch(self):
+        self.ran()
+        self.j("swarm", "model", "--name", "w", "--model", "fake:b")
+        self.output = "ERROR nope"
+        self.step()
+        self.step()
+        self.assertEqual((len(self.runs), self.roster()["w"]["model"]), (1, "fake:b"))
+
+    def test_nothing_to_gain_switches_at_once(self):
+        for row in ({"context": 50_000}, {"turn_ended": time.time() - 7200}, {"compacted": True}):
+            self.ran(**row)
+            self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "fake:b")["status"], "switched", row)
+        self.ran()  # the same model again: its cache is there
+        self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "fake:a")["status"], "switched")
+        self.assertEqual(self.runs, [])
+
+    def test_a_running_turn_ends_after_its_step(self):
+        self.ran(context=50_000, pid=os.getpid())
+        self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "fake:b")["status"], "switching")
+        self.assertIs(hooks.worker_step(self.sw(), "w", "fake", {})["continue"], False)
+        self.assertIsNone(hooks.worker_stop(self.sw(), "w", "fake", {}))
+        self.sup.turn_ended("w", {"kind": "start", "log": self.sw().logs / "w.1.log"}, 0)
+        self.assertEqual(self.roster()["w"]["pid"], 0)
+        self.step()
+        w = self.roster()["w"]
+        self.assertEqual((w["model"], w["last_error"], w["failures"]), ("fake:b", "", 0))
+
+    def test_another_harness_starts_afresh_on_the_summary(self):
+        self.ran(context=50_000, turn_ended=time.time() - 7200)  # whatever its size
+        self.j("swarm", "model", "--name", "w", "--model", "claude:opus")
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.runs, [("fake", "compact", "a"), ("claude", "start", "opus")])
+        w = self.roster()["w"]
+        self.assertEqual((w["harness"], w["model"]), ("claude", "claude:opus"))
+        self.assertNotEqual(w["conversation_id"], "C1")
+        copy = self.sw().logs / "w.1.transcript.jsonl"
+        self.assertEqual(copy.read_text(), "{}\n")
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertTrue(prompt.startswith(
+            "[swarm] You take this part over from a worker on fake:a. Its work is in your workspace, commits and "
+            f"uncommitted changes. Its transcript, to look things up in: {copy}\n\nYou have just started."), prompt)
+        self.assertLess(prompt.index("build the thing"), prompt.index("its last compaction:\nhalf done"))
+
+    def test_another_harness_without_a_readable_summary(self):
+        self.ran()
+        with mock.patch.object(adapters.FakeAdapter, "readable_summary", False), \
+                mock.patch.object(adapters.FakeAdapter, "summary", lambda *_: ""):
+            self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "claude:opus")["status"], "switched")
+        self.step()
+        self.assertEqual(self.runs, [("claude", "start", "opus")])
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertIn("w.1.transcript.jsonl", prompt)
+        self.assertNotIn("last compaction", prompt)
+
+    def test_an_empty_plan_cannot_compact(self):
+        self.ran(quota_pause={"model": "fake:a", "until": time.time() + 9000})
+        self.assertEqual(self.j("swarm", "model", "--name", "w", "--model", "claude:opus")["status"], "switched")
+        w = self.roster()["w"]
+        self.assertNotIn("quota_pause", w)
+        self.assertTrue(w["handoff"]["summary"])  # of an earlier compaction
+
+    def test_before_its_first_turn_there_is_nothing_to_hand_over(self):
+        self.j("swarm", "model", "--name", "w", "--model", "claude:opus")
+        self.assertNotIn("handoff", self.roster()["w"])
+        self.step()
+        self.assertTrue((self.sw().logs / "w.1.in").read_text().startswith("You have just started."))
+
+    def test_a_fork_does_not_claim_the_memory_it_left(self):
+        self.ran(fork_name="x", first_message="You are @w. Everything before this turn is @x's memory.\n\nYour part.",
+                 compacted=True)
+        self.j("swarm", "model", "--name", "w", "--model", "claude:opus")
+        self.step()
+        prompt = (self.sw().logs / "w.2.in").read_text()
+        self.assertNotIn("memory", prompt)
+        self.assertIn("\n\nYour part.", prompt)
 
 
 if __name__ == "__main__":

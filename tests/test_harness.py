@@ -579,6 +579,19 @@ class Compaction(Base):
         self.assertEqual(ad.context_tokens(log, "C1"), 502_100)
         self.assertEqual(ad.context_tokens(self.root / "none", "C1"), 0)
         self.assertIn(ad.compacted_mark, self.log({"type": "system", "subtype": "compact_boundary"}).read_text())
+        p = self.root / "claude" / "projects" / "x" / "C1.jsonl"
+        p.parent.mkdir(parents=True)
+
+        def summary(text):
+            return json.dumps({"isCompactSummary": True, "message": {"content": text}}, separators=(",", ":")) + "\n"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root / "claude")}):
+            self.assertEqual((ad.transcript("C1"), ad.summary("C1")), ("", ""))
+            p.write_text(summary("old") + summary(
+                "This session is being continued ...\n\nSummary:\n1. Built X.\n\nIf you need specific details from "
+                "before compaction (like ...), read the full transcript at: /x") + '{"type":"user"}\n')
+            self.assertEqual((ad.transcript("C1"), ad.summary("C1")), (str(p), "1. Built X."))
+            p.write_text(summary("another form"))
+            self.assertEqual(ad.summary("C1"), "another form")
 
     def test_agy(self):
         ad = adapters.AgyAdapter()
@@ -591,6 +604,14 @@ class Compaction(Base):
                             "input_tokens": 3000, "cache_read_tokens": 400_000, "output_tokens": 7}}},
                        {"event": "result", "result": {"usage": {"input_tokens": 9_000_000}}})
         self.assertEqual(ad.context_tokens(log, "C1"), 403_007)
+        logs = self.root / ".gemini/antigravity-cli/brain/C1/.system_generated/logs"
+        logs.mkdir(parents=True)
+        with mock.patch.object(adapters.Path, "home", return_value=self.root):
+            self.assertEqual((ad.transcript("C1"), ad.summary("C1")), ("", ""))
+            (logs / "transcript_full.jsonl").write_text(json.dumps(
+                {"type": "CHECKPOINT", "content": "# Resuming\n<summary>\nBuilt X.\n</summary>"}) + "\n")
+            self.assertEqual((ad.transcript("C1"), ad.summary("C1")),
+                             (str(logs / "transcript_full.jsonl"), "Built X."))
 
     def test_codex(self):
         ad = adapters.CodexAdapter()

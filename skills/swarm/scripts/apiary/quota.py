@@ -495,6 +495,18 @@ def other_plans(harness: str, now: float | None = None) -> dict[str, float]:
     return out
 
 
+def can_compact(model: str, floor: list[float] | None, now: float | None = None) -> bool:
+    """Whether the plan can pay for a compaction on `model`, by the numbers last
+    recorded: above its 5-hour reserve, and above half the weekly one (a compaction
+    takes under a thousandth of a week, and a pause of days is when parts change plans)."""
+    now = time.time() if now is None else now
+    harness, _, bare = model.partition(":")
+    q = _binding(load().get(harness), bare, now)
+    if exhausted(q, now) and not can_use_credits(q):
+        return False
+    return reserve_pause(model, [floor[0], floor[1] / 2] if floor else None, now) is None
+
+
 def out_until(model: str) -> float:
     """When a session on `model` can run again (0 = it can now, or unknown)."""
     q = lookup(None, model)

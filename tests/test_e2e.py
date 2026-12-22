@@ -417,7 +417,7 @@ class E2E(unittest.TestCase):
         self.sw("swarm", "add", "--name", "w", "--model", "fake:a", "--brief", "go")
         self.wait_until_posted("on b")
         t = self.turns("w")
-        self.assertEqual(t[0]["ended"], "hook: your model switch ended the turn")
+        self.assertEqual(t[0]["ended"], "hook: you go on, on another model, in a moment")
         self.assertTrue(t[1]["prompt"].startswith("You switched to the model fake:b. If your assignment is "
                                                   "unfinished, carry on with it where you left off; otherwise "
                                                   "call swarm_wait."))

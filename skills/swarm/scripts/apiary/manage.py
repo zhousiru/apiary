@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import adapters, grants
 from . import board as B
-from . import models, quota, texts, view, wake, workspace
+from . import models, quota, switch, texts, view, wake, workspace
 from .cli import (NO_SWARM, NOT_MEMBER, SCRIPTS, Flags, UsageError, actor_row, channel_arg,
                   ensure_supervisor, me, need, open_board, out_json, resolve)
 from .errors import (ERR_INVALID, ERR_KILLED, ERR_NOT_MEMBER, ToolError, goq, too_large, wrap,
@@ -232,6 +232,8 @@ def cmd_status(flags: Flags) -> str:
         if m.get("last_error") and not B.is_killed(m):
             # apiary: agy shows a failed turn in the worker's conversation; here it is the only place
             row["error"] = str(m["last_error"])[:300]
+        if m.get("switch"):
+            row["switching_to"] = m["switch"]["model"]
         if row["state"] == "paused":
             row["resumes"] = view.paused_until(m)
             if m["quota_pause"].get("lines"):
@@ -604,13 +606,9 @@ def cmd_model(flags: Flags) -> str:
         models.check_quota(sw, model)
         with sw.edit() as d:
             m = d["members"][actor]
-            if effort:
-                m["effort"] = effort
             _same_harness(actor, m, model)
-            m["desired_model"] = model
-            m["notice"] = texts.self_model_switch_notice(False, model)
-            m["revive"] = True
-            m["self_switch"] = True  # the wait check hook ends the turn; it resumes on the new model
+            # the step hook ends the turn; it resumes on the new model
+            m["switch"] = {"model": model, "effort": effort, "notice": texts.self_model_switch_notice(False, model)}
         return out_json({"status": "switched", "name": actor, "model": model})
     refuse_coordinator_target(actor, name, "switch the model of")
     targets = model_target_names(data["members"], name, actor)
@@ -622,7 +620,7 @@ def cmd_model(flags: Flags) -> str:
     if not all((data["members"][t].get("quota_pause") or {}).get("model") == model for t in targets):
         models.check_quota(sw, model)
     bulk = name not in data["members"]
-    switched, skipped = [], {}
+    switched, skipped, pending = [], {}, False
     with sw.edit() as d:
         for t in targets:
             m = d["members"][t]
@@ -631,26 +629,20 @@ def cmd_model(flags: Flags) -> str:
                 if p.get("lines") and p.get("model") == model:
                     raise ToolError(f"worker {goq(t)} is paused to keep the last of the plan's quota; "
                                     "swarm reserve --percent 0 --weekly 0 lets workers use it")
-                if m.get("pid") and view.pid_alive(int(m["pid"])):
-                    raise ToolError(f"worker {goq(t)} is mid-turn; switch its model once status shows it "
-                                    "waiting")
             except ToolError as e:
                 if not bulk:
                     raise
                 skipped[t] = str(e)
                 continue
-            if models.split(model)[0] != models.harness_of(m):
-                hand_off(sw, t, m, model)
-            m["desired_model"] = m["applied_model"] = m["model"] = model
-            if effort:
-                m["effort"] = effort
-            m.pop("quota_pause", None)
-            m["notice"] = texts.model_switch_notice(actor, model)
-            m["revive"] = True
+            m["switch"] = {"model": model, "effort": effort, "notice": texts.model_switch_notice(actor, model)}
+            if m.get("pid") or switch.compacts(m, quota.reserve_lines(d, models.harness_of(m))):
+                pending = True
+            else:
+                switch.apply(sw, t, m)
             switched.append(t)
     if switched:
         ensure_supervisor(sw)
-    out: dict = {"status": "switched"}
+    out: dict = {"status": "switching" if pending else "switched"}
     if bulk:
         out["names"] = switched
         if skipped:
@@ -658,23 +650,10 @@ def cmd_model(flags: Flags) -> str:
     else:
         out["name"] = switched[0]
     out["model"] = model
+    if pending:
+        out["note"] = ("A worker mid-turn stops after its step, and a long conversation is compacted first; then it "
+                       "goes on by itself.")
     return out_json(out)
-
-
-def hand_off(sw, n: str, m: dict, model: str) -> None:
-    """Another harness cannot resume the conversation: the part starts afresh
-    there, on the old brief and workspace, with the old turns' logs to read."""
-    def turn(p: Path) -> tuple[int, int]:
-        parts = p.name.split(".")
-        return (int(parts[1]) if parts[1].isdigit() else 0, len(parts))
-    logs = sorted(sw.logs.glob(f"{n}.*.log"), key=turn)
-    brief = m.setdefault("brief_message", m.get("first_message") or texts.first_message(
-        n, int(m.get("brief_seq") or 0), m.get("brief") or ""))
-    m["first_message"] = texts.handoff(m.get("model") or models.harness_of(m), [str(p) for p in logs], brief)
-    h = models.split(model)[0]
-    m.update({"harness": h, "conversation_id": adapters.ADAPTERS[h].new_conversation_id(), "started": False,
-              "fork_src": "", "compacted": False, "quota_checked_model": None})
-    m.pop("quota_stop", None)
 
 
 def _same_harness(name: str, m: dict, model: str) -> None:

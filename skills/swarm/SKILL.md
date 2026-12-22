@@ -115,10 +115,11 @@ must act, and cite `#seq` instead of repeating.
   `swarm models` names another.
 - **Quota:** a worker whose model runs out is `paused` and resumes by itself at
   the reset; do not ping it. A `[quota]` line about a pause of days is the user's
-  to decide: wait, or `swarm model --name <worker> --model <model>` on another
-  plan, which starts the part afresh there on its brief, workspace and old turn
-  logs. Within a plan the same command keeps the conversation, and naming the
-  paused model again retries at once.
+  to decide: wait, or move the workers to another plan.
+- **Changing models:** `swarm model --name <worker> --model <model>`, at any time:
+  the worker stops after its step, is compacted when that saves quota, and goes
+  on by itself. On another harness it starts afresh from its brief, a summary and
+  its old transcript. Naming the model it is paused on retries at once.
 - **Reserve:** workers on your own plan stop when 5% of its 5-hour quota (more
   while it burns fast) or 2% of its weekly quota is left, so that you can still
   answer. `swarm reserve --percent <n> --weekly <n>` changes it (0 is off), and

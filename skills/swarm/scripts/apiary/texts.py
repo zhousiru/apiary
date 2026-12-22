@@ -44,14 +44,14 @@ QUOTA_LOW_NO_RESET = ("[quota] model {model} is low on quota ({remaining} remain
 # apiary: a pause that ran out resumes the member (wake.quota_hold)
 QUOTA_RESUMED = ("[quota] The pause is over: {model} has quota again. Go on with your part where you left off; if it is "
                  "finished, call swarm_wait.")
-# apiary: its conversation was compacted before the pause (supervisor.compacts)
-COMPACTED = ("[swarm] Your conversation was compacted during the pause. Read your brief again{brief} and check what "
+# apiary: its conversation was compacted before a pause (supervisor.compacts) or a model switch (switch.compacts)
+COMPACTED = ("[swarm] Your conversation was compacted. Read your brief again{brief} and check what "
              "your working copy holds before you go on.")
-# swarm model to another harness (manage.cmd_model): a new conversation on the old brief
-HANDOFF = ("[swarm] You take this part over from a worker on {old}, stopped by its quota. Its work is in your "
-           "workspace: commits and anything uncommitted. Its conversation is logged turn by turn, as JSON lines, "
-           "in {logs}; the end of the last shows where it stood. Read what you need, not all of it. Its brief, "
-           "now yours:")
+# apiary: the first message of a part taken to another harness (switch.py): this, its brief, the summary
+HANDOFF = ("[swarm] You take this part over from a worker on {old}. Its work is in your workspace, commits and "
+           "uncommitted changes.{transcript}")
+HANDOFF_TRANSCRIPT = " Its transcript, to look things up in: {path}"
+HANDOFF_SUMMARY = "[swarm] Its own summary, from its last compaction:"
 QUOTA_PAUSED = "[quota] paused for quota: {members}. They resume by themselves then."
 # a pause past a 5-hour window (supervisor.tell_long): days, so the user decides
 QUOTA_LONG = ("[quota] The {harness} plan is out until {resets}{left}: its workers are paused until then. Ask the "
@@ -111,8 +111,9 @@ def quota_resumed(model: str) -> str:
     return QUOTA_RESUMED.format(model=model)
 
 
-def handoff(old: str, logs: list[str], brief_message: str) -> str:
-    return HANDOFF.format(old=old, logs=", ".join(logs) or "(none)") + "\n\n" + brief_message
+def handoff(old: str, transcript: str, summary: str, brief: str) -> str:
+    head = HANDOFF.format(old=old, transcript=HANDOFF_TRANSCRIPT.format(path=transcript) if transcript else "")
+    return "\n\n".join([head, brief] + ([HANDOFF_SUMMARY + "\n" + summary] if summary else []))
 
 
 def compacted(brief_seq: int) -> str:
@@ -167,7 +168,7 @@ def worker_channels_paragraph(channels) -> str:
 WAIT_ENDED = "swarm_wait ended the turn"
 COMPACT_ONLY = "this run only compacts the conversation"
 RESERVE_ENDED = "paused until the quota resets; you are told when to go on"
-SELF_SWITCH_ENDED = "your model switch ended the turn"
+SWITCH_ENDED = "you go on, on another model, in a moment"
 # A Claude Code coordinator is woken only by its background swarm_wait (agy
 # rings the conversation itself): said once per head when it ends a turn with
 # workers live and no wait running.

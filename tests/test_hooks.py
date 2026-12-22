@@ -62,10 +62,10 @@ class WorkerHooks(Base):
 
     def test_self_model_switch_ends_the_turn_without_a_park(self):
         self.j("swarm", "model", "--model", "fake:b", member="w")
-        self.assertEqual(self.step(), {"continue": False, "stopReason": "your model switch ended the turn"})
+        self.assertEqual(self.step(), {"continue": False, "stopReason": "you go on, on another model, in a moment"})
         self.assertIsNone(self.stop())
         w = self.roster()["w"]
-        self.assertEqual((w["wake_mode"], w["revive"], w["self_switch"]), ("working", True, True))
+        self.assertEqual((w["wake_mode"], w["switch"]["model"]), ("working", "fake:b"))
 
     def test_stop_parks(self):
         self.assertIsNone(self.stop())
