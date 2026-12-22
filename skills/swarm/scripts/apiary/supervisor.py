@@ -23,11 +23,13 @@ invocations (claude -p / codex exec / agy --input-format stream-json):
   failed on quota pauses its member until the quota resets or its model
   changes (wake.quota_hold): rings are kept, and the member is resumed then;
 - while turns run, the quota numbers they report are followed: once the plan
-  the coordinator runs on is down to its reserve (quota.reserve_pause), its
-  workers' turns end after their current step (the step hook) and none starts
-  until the reset; a weekly limit is told to the coordinator; a long
-  conversation whose prompt cache would not outlive that pause is compacted
-  first, while the cache still serves it (compacts);
+  the coordinator runs on is down to its reserve, raised by what it burns in two
+  minutes (quota.burn_margin), its workers' turns end after their current step
+  (the step hook) and none starts until the reset; under half the reserve a
+  turn is interrupted at once; a long conversation whose prompt cache would not
+  outlive that pause is compacted first, while the cache still serves it and
+  the plan is above its reserve (compacts); a pause longer than a 5-hour window
+  is told to the coordinator, for the user to choose (tell_long);
 - a nudge (a post naming a working member) never interrupts a turn; it rings
   a member whose turn is not running (agy's idle probe);
 - Codex coordinators get their rings queued into their own session (`codex
@@ -137,6 +139,7 @@ class Supervisor:
         self.last_coord_queue = 0.0
         self.coord_turn: str | None = None
         self.quota_watched = 0.0
+        self.burn: dict[str, list[tuple[float, float, float]]] = {}  # model -> (t, 5-hour left, reset)
         self.agy_usage: threading.Thread | None = None
 
     # ------------------------------------------------------------- lifecycle
@@ -281,8 +284,6 @@ class Supervisor:
         self.quota_watched = now()
         shared = {}
         for n, p in self.procs.items():
-            if p["kind"] == "compact":  # what the reserve is for
-                continue
             m = data["members"].get(n) or {}
             harness = models.harness_of(m)
             lines = quota.reserve_lines(data, harness)
@@ -298,14 +299,61 @@ class Supervisor:
                 # its turns report nothing: `agy usage`, at most every AGY_REFRESH_S, takes seconds
                 self.agy_usage = threading.Thread(target=quota._refresh_agy, daemon=True)
                 self.agy_usage.start()
+        for model in {data["members"][n].get("model") or "" for n in shared}:
+            self.track_burn(model)
         for n, lines in shared.items():
-            m = data["members"][n]
-            pause = None if m.get("quota_stop") else quota.reserve_pause(m.get("model") or "", lines, now())
+            m, p = data["members"][n], self.procs[n]
+            model = m.get("model") or ""
+            if quota.reserve_pause(model, [x / 2 for x in lines], now()):
+                self.interrupt(n, m, p, lines)
+                continue
+            if p["kind"] == "compact" or m.get("quota_stop"):
+                continue
+            pause = self.reserve_pause(model, lines)
             if pause:
                 with self.sw.edit() as d:
                     d["members"][n]["quota_stop"] = pause
-                    self.tell_weekly(d, pause)
+                    self.tell_long(d, pause)
                 log(f"{n}: {pause['left']:.0%} of the quota is left; its turn ends after this step")
+
+    def track_burn(self, model: str) -> None:
+        left = quota.short_left(model, now())
+        if left:
+            quota.track_burn(self.burn.setdefault(model, []), left)
+
+    def reserve_pause(self, model: str, lines: list[float] | None) -> dict | None:
+        """The reserve's pause of a worker on `model`, raised by the plan's burn."""
+        burn = self.burn.get(model) or []
+        margin = quota.burn_margin(burn) if burn and now() - burn[-1][0] < quota.BURN_SPAN_S else 0.0  # else idle
+        pause = quota.reserve_pause(model, quota.raised(lines, margin), now())
+        if pause:
+            pause["floor"] = lines
+        return pause
+
+    def interrupt(self, n: str, m: dict, p: dict, lines: list[float]) -> None:
+        """Under half the reserve: a reply in flight would eat into the coordinator's
+        part, so the turn (or compaction) stops now instead of after its step."""
+        if p.get("interrupted"):
+            if now() - p["interrupted"] > 20:
+                sig = signal.SIGTERM
+            else:
+                return
+        else:
+            sig = signal.SIGINT
+            p["interrupted"] = now()
+            if p["kind"] != "compact":
+                stop = m.get("quota_stop") or self.reserve_pause(m.get("model") or "", lines)
+                if stop:
+                    stop["done"] = True
+                    with self.sw.edit() as d:
+                        d["members"][n]["quota_stop"] = stop
+                        self.tell_long(d, stop)
+            log(f"{n}: under half the quota reserve; stopping its "
+                + ("compaction" if p["kind"] == "compact" else "turn") + " now")
+        try:
+            os.killpg(p["pid"], sig)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     # ------------------------------------------------------------- compaction
     @staticmethod
@@ -319,6 +367,8 @@ class Supervisor:
         ended = float(m.get("turn_ended") or 0)
         if not now() - ended < ad.cache_s <= pause["until"] + quota.RESET_GRACE_S - ended:
             return False
+        if quota.reserve_pause(pause.get("model") or m.get("model") or "", pause.get("floor"), now()):
+            return False  # what is left is the coordinator's
         return ad.context_tokens(Path(m["turn_log"]), m.get("conversation_id") or "") >= COMPACT_MIN_TOKENS
 
     def start_compaction(self, n: str) -> None:
@@ -351,13 +401,17 @@ class Supervisor:
                 pass
 
     @staticmethod
-    def tell_weekly(d: dict, pause: dict) -> None:
-        """A weekly reserve holds workers for days: the coordinator hears of it, once per reset."""
-        if not pause.get("weekly") or abs(float(d.get("weekly_told") or 0) - pause["until"]) < 3600:
+    def tell_long(d: dict, pause: dict) -> None:
+        """A pause past a 5-hour window holds workers for days: the coordinator hears
+        of it once per plan and reset, with what the user can choose."""
+        harness = pause["model"].partition(":")[0]
+        told = d.setdefault("long_told", {})
+        if pause["until"] - now() < quota.LONG_PAUSE_S or abs(float(told.get(harness) or 0) - pause["until"]) < 3600:
             return
-        d["weekly_told"] = pause["until"]
-        d["members"]["coordinator"].setdefault("notices", []).append(texts.quota_weekly(
-            pause["left"], pause["model"].partition(":")[0], quota.format_time(pause["until"])))
+        told[harness] = pause["until"]
+        d["members"]["coordinator"].setdefault("notices", []).append(texts.quota_long(
+            harness, quota.format_time(pause["until"]), pause.get("left") if pause.get("lines") else None,
+            quota.other_plans(harness)))
 
     # ------------------------------------------------------------- waking
     def schedule(self, data: dict) -> None:
@@ -383,12 +437,12 @@ class Supervisor:
             reason = self.due(m)
             if reason:
                 harness, bare = models.run_model(m)
-                pause = quota.reserve_pause(models.join(harness, bare), quota.reserve_lines(data, harness), now())
+                pause = self.reserve_pause(models.join(harness, bare), quota.reserve_lines(data, harness))
                 if pause:
                     pause["compact"] = self.compacts(m, pause)
                     with self.sw.edit() as d:
                         d["members"][n]["quota_pause"] = pause
-                        self.tell_weekly(d, pause)
+                        self.tell_long(d, pause)
                     log(f"{n}: {pause['left']:.0%} of the quota is left; it is paused until "
                         f"{quota.format_time(pause['until'])}")
                     continue
@@ -572,6 +626,7 @@ class Supervisor:
                                                         else f"exit code {rc}"))[:500]
                 if res.get("quota"):
                     q = m["quota_pause"] = quota.pause(m.get("model") or "", rec, m["last_error"], now())
+                    self.tell_long(d, q)
                     log(f"{n} ran out of quota; it is paused until {quota.format_time(q['until'])}"
                         + (" (no reset time given: a probe)" if q.get("probe") else ""))
                 else:

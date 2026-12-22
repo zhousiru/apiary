@@ -57,6 +57,13 @@ RESET_GRACE_S = float(os.environ.get("APIARY_QUOTA_GRACE", "30"))  # resume this
 RESERVE = (5.0, 2.0)
 RESERVE_AGY = (10.0, 2.0)
 PROBE_S = 900.0  # the harness named no reset time: try again after this
+# The 5-hour reserve is raised by what the plan burns in BURN_LEAD_S at its rate
+# over the last BURN_SPAN_S, at most BURN_MAX: turns end a step late and replies in
+# flight finish, and six workers burn 5% a minute.
+BURN_LEAD_S = 120.0
+BURN_SPAN_S = 120.0
+BURN_MAX = 0.15
+LONG_PAUSE_S = 6 * 3600.0  # longer than a 5-hour window can hold: the user decides
 # agy's "Resets in 2h30m18s."
 RESETS_IN_RE = re.compile(r"resets? in\s+((?:\d+\s*[dhms]\s*)+)", re.I)
 
@@ -411,6 +418,46 @@ def reserve_lines(data: dict, harness: str) -> list[float] | None:
     return lines if any(lines) else None
 
 
+def short_left(model: str, now: float | None = None) -> tuple[float, float, float] | None:
+    """(when reported, fraction left, reset) of the tightest 5-hour window of `model`."""
+    now = time.time() if now is None else now
+    harness, _, bare = model.partition(":")
+    rec = load().get(harness)
+    ws = [w for w in _live_windows(rec, bare, now) if not is_weekly(w["name"])]
+    if not ws:
+        return None
+    w = min(ws, key=lambda x: x["remaining"])
+    return float(rec.get("t") or 0), float(w["remaining"]), float(w.get("resets_at") or 0)
+
+
+def track_burn(samples: list[tuple[float, float, float]], left: tuple[float, float, float]) -> None:
+    """Add a reading to `samples`, the last BURN_SPAN_S of one window. Turns report
+    the figure of their request's start, so a late one can show more left: within
+    a window what is left only falls."""
+    t, x, reset = left
+    if samples and abs(samples[-1][2] - reset) > 60:  # a new window
+        samples.clear()
+    if samples and t <= samples[-1][0]:
+        return
+    samples.append((t, min(x, samples[-1][1]) if samples else x, reset))
+    while len(samples) > 2 and samples[1][0] <= t - BURN_SPAN_S:
+        samples.pop(0)
+
+
+def burn_margin(samples: list[tuple]) -> float:
+    """What the plan burns in BURN_LEAD_S at the rate of `samples` ((t, left, ...),
+    oldest first), at most BURN_MAX."""
+    if len(samples) < 2 or samples[-1][0] - samples[0][0] < 60:
+        return 0.0
+    (t0, l0), (t1, l1) = samples[0][:2], samples[-1][:2]
+    return min(max(0.0, (l0 - l1) / (t1 - t0) * BURN_LEAD_S), BURN_MAX)
+
+
+def raised(lines: list[float] | None, margin: float) -> list[float] | None:
+    """The reserve lines with the burn margin on the 5-hour one."""
+    return [lines[0] + margin if lines[0] else 0.0, lines[1]] if lines else None
+
+
 def reserve_pause(model: str, lines: list[float] | None, now: float | None = None) -> dict | None:
     """The pause of a worker on `model` once the numbers last recorded are at
     or under the reserve, else None."""
@@ -428,6 +475,24 @@ def reserve_pause(model: str, lines: list[float] | None, now: float | None = Non
     last = max(hit, key=lambda w: w["resets_at"])
     return {"model": model, "t": now, "until": last["resets_at"], "windows": True, "lines": lines,
             "weekly": is_weekly(last["name"]), "left": last["remaining"]}
+
+
+def other_plans(harness: str, now: float | None = None) -> dict[str, float]:
+    """{harness: fraction left} of the other plans on record that can take work."""
+    from . import adapters
+    now = time.time() if now is None else now
+    out = {}
+    for h, rec in load().items():
+        if h == harness or h not in adapters.ADAPTERS or not isinstance(rec, dict):
+            continue
+        # by plan: a window of some models only (agy's) counts for its best model
+        ws = [w for w in rec.get("windows") or [] if not w.get("resets_at") or w["resets_at"] > now]
+        plan = [float(w["remaining"]) for w in ws if not w.get("models")]
+        some = [float(w["remaining"]) for w in ws if w.get("models")]
+        left = min(plan + ([max(some)] if some else []), default=None)
+        if left is not None and (left > 0.1 or rec.get("credits")):
+            out[h] = left
+    return out
 
 
 def out_until(model: str) -> float:

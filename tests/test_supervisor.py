@@ -254,9 +254,58 @@ class Reserve(Base):
         self.sup.schedule(self.sw().load())
         self.assertEqual(len(self.roster()["coordinator"]["notices"]), 1)
         out = self.text("swarm_wait", "--since", "2", "--timeout", "5")
-        self.assertIn("[quota] 2% of the fake plan's weekly quota is left", out)
+        self.assertIn("[quota] The fake plan is out until", out)
+        self.assertIn("but for its 2% reserve", out)
         self.assertNotIn("[timeout]", out)
         self.assertNotIn("notices", self.roster()["coordinator"])
+
+    def running(self):
+        import subprocess
+        p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.sup.procs["w"] = {"pid": p.pid, "popen": p, "log": None, "kind": "start", "started": time.time()}
+        with self.sw().edit() as d:
+            d["members"]["w"].update({"pid": p.pid, "turns": 1, "started": True, "turn_kind": "start"})
+        return p
+
+    def test_a_fast_burn_ends_turns_early(self):
+        p = self.running()
+        self.report(0.88)  # 12% left: over the 5% reserve
+        self.sup.watch_quota(self.sw().load())
+        self.assertNotIn("quota_stop", self.roster()["w"])
+        self.sup.burn["fake:a"] = [(time.time() - 120, 0.24, self.reset)]  # but 6% a minute: 12% in two
+        self.sup.quota_watched = 0
+        self.sup.watch_quota(self.sw().load())
+        stop = self.roster()["w"]["quota_stop"]
+        self.assertEqual((stop["floor"], stop.get("done")), ([0.05, 0.02], None))
+        self.assertAlmostEqual(stop["lines"][0], 0.17, places=2)
+        self.assertIsNone(p.poll())  # it ends after its step
+
+    def test_under_half_the_reserve_a_turn_stops_at_once(self):
+        p = self.running()
+        self.report(0.98)
+        self.sup.watch_quota(self.sw().load())
+        self.assertEqual(p.wait(5), -2)  # SIGINT
+        self.assertTrue(self.roster()["w"]["quota_stop"]["done"])
+        self.sup.reap()
+        w = self.roster()["w"]
+        self.assertEqual((w["quota_pause"]["until"], w.get("failures"), view.member_state("w", w, True)),
+                         (self.reset, 0, "paused"))
+        self.assertFalse(w["quota_pause"]["compact"])  # what is left is the coordinator's
+
+    def test_a_pause_of_days_is_told_with_the_choices(self):
+        d = {"members": {"coordinator": {}}}
+        until = time.time() + 3 * 86400
+        with mock.patch.object(supervisor.quota, "other_plans", return_value={"codex": 0.62}):
+            self.sup.tell_long(d, {"model": "fake:a", "until": time.time() + 3 * 3600})  # a 5-hour window: no
+            self.assertNotIn("notices", d["members"]["coordinator"])
+            self.sup.tell_long(d, {"model": "fake:a", "until": until})  # ran out: no reserve to offer
+            self.sup.tell_long(d, {"model": "fake:a", "until": until + 60})  # the same reset
+        (n,) = d["members"]["coordinator"]["notices"]
+        self.assertTrue(n.startswith("[quota] The fake plan is out until "))
+        self.assertNotIn("reserve", n)
+        self.assertIn("swarm model --name <worker> --model <model>", n)
+        self.assertTrue(n.endswith("Quota left: codex 62%."))
 
     def test_a_wait_with_only_paused_workers_times_out_once(self):
         self.report(0.96)
@@ -269,6 +318,10 @@ class Reserve(Base):
         t0 = time.time()
         tools._block(sw, "coordinator", 1, 0, t0, stop, 1)
         self.assertGreater(time.time() - t0, 1)  # held until it was stopped
+        with mock.patch.object(tools, "WAIT_MAX_S", 1.0):  # but not until its prompt cache goes cold
+            t0 = time.time()
+            self.assertIn("paused for quota: w until", tools._block(sw, "coordinator", 1, 0, t0, {"flag": False}, 1))
+            self.assertLess(time.time() - t0, 3)
 
 
 class Compaction(Base):
@@ -305,6 +358,17 @@ class Compaction(Base):
     def finish(self):
         self.sup.procs["w"]["popen"].wait()
         self.sup.reap()
+
+    def test_not_out_of_the_coordinators_part(self):
+        supervisor.quota.record("fake", supervisor.quota.from_claude({"unifiedWindows": {
+            "five_hour": {"utilization": 0.97, "resetsAt": int(time.time()) + 7200}}}))
+        log = self.sw().logs / "w.1.log"
+        log.write_text("SESSION s-w\nCONTEXT 300000\n")
+        m = {"model": "fake:a", "harness": "fake", "started": True, "turn_log": str(log), "turn_ended": time.time(),
+             "turn_kind": "start"}
+        pause = {"model": "fake:a", "until": time.time() + 7200}
+        self.assertTrue(self.sup.compacts(m, pause))
+        self.assertFalse(self.sup.compacts(m, dict(pause, floor=[0.05, 0.02])))
 
     def test_compacts_once_then_sleeps_and_says_so_at_the_resume(self):
         self.stopped()

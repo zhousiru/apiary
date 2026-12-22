@@ -165,6 +165,34 @@ class Quota(Base):
                                                        "seven_day_opus", "primary (300 min)")],
                          [True, False, True, False])
 
+    def test_burn_margin(self):
+        self.assertEqual(quota.burn_margin([]), 0.0)
+        self.assertEqual(quota.burn_margin([(NOW, 0.3), (NOW + 30, 0.2)]), 0.0)  # too short to tell
+        # 18:52-18:56 of swarm 32762754, six workers: 22% to 4% left in 220 s, so it stops at 15% left
+        self.assertAlmostEqual(quota.burn_margin([(NOW, 0.22), (NOW + 220, 0.04)]), 0.098, places=3)
+        self.assertEqual(quota.burn_margin([(NOW, 0.5), (NOW + 60, 0.3)]), 0.15)  # at most
+        self.assertAlmostEqual(quota.burn_margin([(NOW, 0.5), (NOW + 120, 0.44)]), 0.06)
+        self.assertEqual(quota.burn_margin([(NOW, 0.4), (NOW + 120, 0.5)]), 0.0)
+        s = []
+        for x in ((NOW, 0.30, 9e3), (NOW + 30, 0.25, 9e3), (NOW + 40, 0.29, 9e3),  # a late report
+                  (NOW + 20, 0.1, 9e3), (NOW + 100, 0.22, 9e3), (NOW + 160, 0.2, 9e3)):
+            quota.track_burn(s, x)
+        self.assertEqual(s, [(NOW + 40, 0.25, 9e3), (NOW + 100, 0.22, 9e3), (NOW + 160, 0.2, 9e3)])
+        quota.track_burn(s, (NOW + 170, 0.97, 27e3))  # the reset
+        self.assertEqual(s, [(NOW + 170, 0.97, 27e3)])
+        self.assertEqual(quota.raised([0.05, 0.02], 0.06), [0.11, 0.02])
+        self.assertEqual(quota.raised([0.0, 0.02], 0.06), [0.0, 0.02])  # off stays off
+        self.assertIsNone(quota.raised(None, 0.06))
+
+    def test_other_plans(self):
+        quota.record("claude", quota.from_claude(claude_info(five=0.4, week=0.2)))
+        quota.record("codex", quota.from_codex(dict(CODEX_RL, credits=None)))
+        quota.record("agy", {"t": time.time(), "windows": [
+            {"name": "Weekly", "remaining": 0.3, "resets_at": time.time() + 9000, "models": ["g-a"]},
+            {"name": "Weekly", "remaining": 0.05, "resets_at": time.time() + 9000, "models": ["g-b"]}]})
+        self.assertEqual(quota.other_plans("codex"), {"claude": 0.6, "agy": 0.3})
+        self.assertEqual(quota.other_plans("claude"), {"agy": 0.3})  # codex is out
+
     def test_running_turns_report_quota(self):
         log = self.root / "t.log"
         log.write_text("\n".join(json.dumps(x, separators=(",", ":")) for x in (

@@ -627,7 +627,6 @@ def cmd_model(flags: Flags) -> str:
         for t in targets:
             m = d["members"][t]
             try:
-                _same_harness(t, m, model)
                 p = m.get("quota_pause") or {}
                 if p.get("lines") and p.get("model") == model:
                     raise ToolError(f"worker {goq(t)} is paused to keep the last of the plan's quota; "
@@ -640,6 +639,8 @@ def cmd_model(flags: Flags) -> str:
                     raise
                 skipped[t] = str(e)
                 continue
+            if models.split(model)[0] != models.harness_of(m):
+                hand_off(sw, t, m, model)
             m["desired_model"] = m["applied_model"] = m["model"] = model
             if effort:
                 m["effort"] = effort
@@ -658,6 +659,22 @@ def cmd_model(flags: Flags) -> str:
         out["name"] = switched[0]
     out["model"] = model
     return out_json(out)
+
+
+def hand_off(sw, n: str, m: dict, model: str) -> None:
+    """Another harness cannot resume the conversation: the part starts afresh
+    there, on the old brief and workspace, with the old turns' logs to read."""
+    def turn(p: Path) -> tuple[int, int]:
+        parts = p.name.split(".")
+        return (int(parts[1]) if parts[1].isdigit() else 0, len(parts))
+    logs = sorted(sw.logs.glob(f"{n}.*.log"), key=turn)
+    brief = m.setdefault("brief_message", m.get("first_message") or texts.first_message(
+        n, int(m.get("brief_seq") or 0), m.get("brief") or ""))
+    m["first_message"] = texts.handoff(m.get("model") or models.harness_of(m), [str(p) for p in logs], brief)
+    h = models.split(model)[0]
+    m.update({"harness": h, "conversation_id": adapters.ADAPTERS[h].new_conversation_id(), "started": False,
+              "fork_src": "", "compacted": False, "quota_checked_model": None})
+    m.pop("quota_stop", None)
 
 
 def _same_harness(name: str, m: dict, model: str) -> None:
@@ -849,7 +866,7 @@ def cmd_reserve(flags: Flags) -> str:
                 raise ToolError(f"unknown harness {goq(bad[0])}; one of {', '.join(adapters.ADAPTERS)}")
         with sw.edit() as d:
             d["reserve"] = {**(d.get("reserve") or {}), **new}
-            d.pop("weekly_told", None)
+            d.pop("long_told", None)
             d["members"][COORD].pop("notices", None)
             for m in d["members"].values():  # judged again by the new lines
                 if (m.get("quota_pause") or {}).get("lines"):

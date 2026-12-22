@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -447,9 +448,6 @@ class KillModelTitle(Base):
                       e("swarm", "model", "--name", "lead", "--model", "fake:zz"))
         self.assertTrue(e("swarm", "model", "--name", "lead", "--model", "fake:zz").endswith(
             ', or any model listed by swarm{action:"models", all:true}'))
-        self.assertEqual(e("swarm", "model", "--name", "lead", "--model", "claude:opus"),
-                         '"lead" runs on fake; switching it to claude would lose its conversation: pick a fake model, or '
-                         "add a new worker")
         out = self.j("swarm", "model", "--name", "lead", "--model", "Fake B")  # a display name
         self.assertEqual(out, {"status": "switched", "name": "lead", "model": "fake:b"})
         lead = self.roster()["lead"]
@@ -632,8 +630,25 @@ class AgyModels(Base):
         self.assertIn("agy has no max variant of gemini-4-neon-high: its levels are high, low, medium, xhigh",
                       self.err("swarm", "add", "--name", "x", "--brief", "b", "--model", "agy:gemini-4-neon-high",
                                "--effort", "max"))
-        self.assertIn('"g" runs on agy; switching it to fake would lose its conversation',
-                      self.err("swarm", "model", "--name", "g", "--model", "fake:a"))
+        # another harness: the part starts afresh there, on the old brief and the old turns' logs
+        logs = self.sw().logs
+        for f in ("g.2.log", "g.1.compact.log", "g.1.log", "g.10.log", "gx.1.log"):
+            (logs / f).write_text("{}\n")
+        first = self.roster()["g"]["first_message"]
+        with self.sw().edit() as d:
+            d["members"]["g"].update({"started": True, "turns": 10,
+                                      "quota_pause": {"model": "agy:gemini-4-carbon-high", "until": 9e9}})
+        self.assertEqual(self.j("swarm", "model", "--name", "g", "--model", "fake:a")["model"], "fake:a")
+        g = self.roster()["g"]
+        self.assertEqual((g["harness"], g["model"], g["started"], g["conversation_id"], g["revive"]),
+                         ("fake", "fake:a", False, g["conversation_id"], True))
+        self.assertNotEqual(g["conversation_id"], "C1")
+        self.assertNotIn("quota_pause", g)
+        self.assertTrue(g["first_message"].startswith(
+            "[swarm] You take this part over from a worker on agy:gemini-4-carbon-high"))
+        self.assertTrue(g["first_message"].endswith("\n\n" + first))
+        names = [f.rsplit("/", 1)[1] for f in re.findall(r"\S+\.log", g["first_message"])]
+        self.assertEqual(names, ["g.1.log", "g.1.compact.log", "g.2.log", "g.10.log"])
 
 
 class Permissions(Base):

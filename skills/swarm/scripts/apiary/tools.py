@@ -343,6 +343,11 @@ def coordinator_quota_line(sw, c: dict) -> str:
     return quota.low_warning(sw, model)
 
 
+# A wait returns within this, so that waking the coordinator finds its prompt cache
+# (an hour) and costs a tenth of a cold start.
+WAIT_MAX_S = float(os.environ.get("APIARY_WAIT_MAX", "3300"))
+
+
 def coordinator_out_until(c: dict) -> float:
     """When the coordinator's session can run again (0 = now): waking it while
     its own model is out of quota fails the turn and loses the wake. The model
@@ -402,7 +407,7 @@ def cmd_wait(flags: Flags) -> str:
     # it returns: block until a post rings it.
     print(line, flush=True)
     ensure_supervisor(sw)
-    timeout = flags.int("timeout", 1500) or 1500
+    timeout = min(flags.int("timeout", 1500) or 1500, int(WAIT_MAX_S))
     deadline = time.time() + timeout
     stop = {"flag": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("flag", True))
@@ -460,8 +465,8 @@ def _block(sw, actor: str, eff: int, timeout: int, deadline: float, stop: dict, 
             return "\n".join(lines)
         if time.time() >= deadline:
             paused = only_paused(data) if actor == "coordinator" else ""
-            if not paused or mm.get("paused_told") != paused:
-                if paused:  # said once; after that the wait holds until a worker resumes
+            if not paused or mm.get("paused_told") != paused or time.time() >= deadline - timeout + WAIT_MAX_S:
+                if paused:  # said once; then it holds until a worker resumes, or its cache would go cold
                     with sw.edit() as d:
                         d["members"][actor]["paused_told"] = paused
                 break

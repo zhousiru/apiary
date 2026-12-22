@@ -47,11 +47,16 @@ QUOTA_RESUMED = ("[quota] The pause is over: {model} has quota again. Go on with
 # apiary: its conversation was compacted before the pause (supervisor.compacts)
 COMPACTED = ("[swarm] Your conversation was compacted during the pause. Read your brief again{brief} and check what "
              "your working copy holds before you go on.")
+# swarm model to another harness (manage.cmd_model): a new conversation on the old brief
+HANDOFF = ("[swarm] You take this part over from a worker on {old}, stopped by its quota. Its work is in your "
+           "workspace: commits and anything uncommitted. Its conversation is logged turn by turn, as JSON lines, "
+           "in {logs}; the end of the last shows where it stood. Read what you need, not all of it. Its brief, "
+           "now yours:")
 QUOTA_PAUSED = "[quota] paused for quota: {members}. They resume by themselves then."
-# the reserve reached on a weekly limit: days, so the user decides
-QUOTA_WEEKLY = ("[quota] {left} of the {harness} plan's weekly quota is left, so the workers on it are paused until "
-                "{resets}. Tell the user and let them choose: wait for the reset, or let the workers use the rest "
-                "(swarm reserve --weekly 0).")
+# a pause past a 5-hour window (supervisor.tell_long): days, so the user decides
+QUOTA_LONG = ("[quota] The {harness} plan is out until {resets}{left}: its workers are paused until then. Ask the "
+              "user whether to wait{rest} or to hand their parts to another plan: swarm model --name <worker> "
+              "--model <model> starts it afresh there on the same brief and workspace. {others}")
 
 # ---- stop hook and wait check hook
 PARK_GUARD_WORKING = "[board] new messages call on you; read_board before ending your turn"
@@ -106,12 +111,21 @@ def quota_resumed(model: str) -> str:
     return QUOTA_RESUMED.format(model=model)
 
 
+def handoff(old: str, logs: list[str], brief_message: str) -> str:
+    return HANDOFF.format(old=old, logs=", ".join(logs) or "(none)") + "\n\n" + brief_message
+
+
 def compacted(brief_seq: int) -> str:
     return COMPACTED.format(brief=f" (#{brief_seq})" if brief_seq else "")
 
 
-def quota_weekly(left: float, harness: str, resets: str) -> str:
-    return QUOTA_WEEKLY.format(left=f"{left:.0%}", harness=harness, resets=resets)
+def quota_long(harness: str, resets: str, left: float | None, others: dict[str, float]) -> str:
+    """left: the reserve's share of the plan, which the workers may still use."""
+    return QUOTA_LONG.format(
+        harness=harness, resets=resets, left=f" but for its {left:.0%} reserve" if left is not None else "",
+        rest=", to let them use the reserve (swarm reserve --weekly 0)" if left is not None else "",
+        others=("Quota left: " + ", ".join(f"{h} {x:.0%}" for h, x in others.items()) + "."
+                if others else "No other plan has quota on record; swarm models lists them."))
 
 
 def quota_paused(members: dict[str, str]) -> str:
